@@ -2913,12 +2913,13 @@ fn choose_candidate(
 /// selected command, only leave the already-populated submenu in place.
 unsafe fn initialize_submenu(menu: &IContextMenu, submenu: HMENU, position: u32) {
     if let Ok(extension) = menu.cast::<IContextMenu3>() {
+        let mut result = LRESULT(0);
         match unsafe {
             extension.HandleMenuMsg2(
                 WM_INITMENUPOPUP,
                 WPARAM(submenu.0 as usize),
                 LPARAM(position as isize),
-                None,
+                Some(&mut result),
             )
         } {
             Ok(_) => return,
@@ -2947,35 +2948,63 @@ unsafe fn registered_command_id(
     path: &[String],
     ordinals: &[u32],
     leaf_verb: &str,
+    initialized_submenu: bool,
 ) -> Result<u32> {
     anyhow::ensure!(
         !path.is_empty() && path.len() <= 6,
         "Invalid menu command path"
     );
-    let mut candidates = Vec::new();
-    for position in 0..unsafe { GetMenuItemCount(Some(popup)) }.clamp(0, 256) {
-        let mut text = [0u16; 1024];
-        let mut item = MENUITEMINFOW {
-            cbSize: size_of::<MENUITEMINFOW>() as u32,
-            fMask: MIIM_ID | MIIM_STRING | MIIM_SUBMENU | MIIM_STATE,
-            dwTypeData: windows::core::PWSTR(text.as_mut_ptr()),
-            cch: text.len() as u32,
-            ..Default::default()
-        };
-        unsafe { GetMenuItemInfoW(popup, position as u32, true, &mut item) }?;
-        let label = String::from_utf16_lossy(
-            &text[..text.iter().position(|c| *c == 0).unwrap_or(text.len())],
-        );
-        if normalized_menu_title(&label) == normalized_menu_title(&path[0]) {
-            candidates.push(MenuCandidate {
-                position: position as u32,
-                id: item.wID,
-                submenu: item.hSubMenu,
-                disabled: item.fState.contains(MFS_DISABLED),
-                verb: canonical_verb(menu, item.wID),
-            });
+    let start = std::time::Instant::now();
+    let candidates = loop {
+        let mut candidates = Vec::new();
+        for position in 0..unsafe { GetMenuItemCount(Some(popup)) }.clamp(0, 256) {
+            let mut text = [0u16; 1024];
+            let mut item = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID | MIIM_STRING | MIIM_SUBMENU | MIIM_STATE,
+                dwTypeData: windows::core::PWSTR(text.as_mut_ptr()),
+                cch: text.len() as u32,
+                ..Default::default()
+            };
+            unsafe { GetMenuItemInfoW(popup, position as u32, true, &mut item) }?;
+            let label = String::from_utf16_lossy(
+                &text[..text.iter().position(|c| *c == 0).unwrap_or(text.len())],
+            );
+            if normalized_menu_title(&label) == normalized_menu_title(&path[0]) {
+                candidates.push(MenuCandidate {
+                    position: position as u32,
+                    id: item.wID,
+                    submenu: item.hSubMenu,
+                    disabled: item.fState.contains(MFS_DISABLED),
+                    verb: canonical_verb(menu, item.wID),
+                });
+            }
         }
-    }
+        if !candidates.is_empty()
+            || !initialized_submenu
+            || start.elapsed() >= std::time::Duration::from_millis(1500)
+        {
+            break candidates;
+        }
+        // Some handlers (notably Send To) publish children asynchronously.
+        // Wait only in the invocation helper, after initializing the selected
+        // submenu. The interactive menu never polls or loads other submenus.
+        unsafe {
+            MsgWaitForMultipleObjectsEx(None, 25, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                if message.message == WM_QUIT {
+                    PostQuitMessage(message.wParam.0 as i32);
+                    anyhow::bail!("Registered menu operation was cancelled");
+                }
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+                if start.elapsed() >= std::time::Duration::from_millis(1500) {
+                    break;
+                }
+            }
+        }
+    };
     anyhow::ensure!(
         !candidates.is_empty(),
         "系统菜单已变化：没有找到所选命令，请重新打开菜单"
@@ -3006,7 +3035,7 @@ unsafe fn registered_command_id(
     );
     unsafe { initialize_submenu(menu, candidate.submenu, candidate.position) };
     let rest = ordinals.get(1..).unwrap_or(&[]);
-    unsafe { registered_command_id(menu, candidate.submenu, &path[1..], rest, leaf_verb) }
+    unsafe { registered_command_id(menu, candidate.submenu, &path[1..], rest, leaf_verb, true) }
 }
 /// Shell's background Sharing submenu expects Explorer's IShellView site.
 /// Keep the system's parent label, but give its context-appropriate commands application
@@ -3707,6 +3736,7 @@ fn context_menu_options(
                 &selection.path,
                 &selection.ordinals,
                 &selection.verb,
+                false,
             )?
         } else {
             TrackPopupMenuEx(
