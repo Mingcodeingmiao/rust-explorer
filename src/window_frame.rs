@@ -23,6 +23,118 @@ fn top_hit(x: i32, y: i32, width: i32, height: i32, frame_x: i32, frame_y: i32) 
     })
 }
 
+// Save normal placement in physical screen coordinates. WINDOWPLACEMENT
+// itself uses workspace coordinates, which can differ on each monitor.
+pub fn screen_placement(handle: isize) -> Option<[i32; 4]> {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    let hwnd = HWND(handle as *mut _);
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }.ok()?;
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let (dx, dy) = workspace_offset(monitor)?;
+    let rect = placement.rcNormalPosition;
+    Some([
+        rect.left + dx,
+        rect.top + dy,
+        rect.right + dx,
+        rect.bottom + dy,
+    ])
+}
+
+fn workspace_offset(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<(i32, i32)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }
+        .as_bool()
+        .then_some((
+            info.rcWork.left - info.rcMonitor.left,
+            info.rcWork.top - info.rcMonitor.top,
+        ))
+}
+
+pub fn legacy_screen_placement(display_index: u32, bounds: [f32; 4]) -> Option<[i32; 4]> {
+    use windows::Win32::{
+        Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR},
+        UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+    };
+    use windows::core::BOOL;
+    // GPUI's Windows DisplayId is the ordinal in EnumDisplayMonitors.
+    unsafe extern "system" fn visit(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let (index, target) = unsafe { &mut *(data.0 as *mut (u32, HMONITOR)) };
+        if *index == 0 {
+            *target = monitor;
+            return BOOL(0);
+        }
+        *index -= 1;
+        BOOL(1)
+    }
+    let mut selection = (display_index, HMONITOR::default());
+    let _ = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(visit),
+            LPARAM(&mut selection as *mut _ as isize),
+        )
+    };
+    let (mut x_dpi, mut y_dpi) = (0, 0);
+    unsafe { GetDpiForMonitor(selection.1, MDT_EFFECTIVE_DPI, &mut x_dpi, &mut y_dpi) }.ok()?;
+    let scale = x_dpi as f32 / 96.;
+    let [x, y, width, height] = bounds;
+    Some([x, y, x + width, y + height].map(|value| (value * scale).round() as i32))
+}
+
+pub fn restore_screen_placement(handle: isize, rect: [i32; 4], maximized: bool) {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
+    let [left, top, right, bottom] = rect;
+    if !(320..=32768).contains(&right.saturating_sub(left))
+        || !(240..=32768).contains(&bottom.saturating_sub(top))
+    {
+        return;
+    }
+    let bounds = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let monitor = unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) };
+    let Some((dx, dy)) = workspace_offset(monitor) else {
+        return;
+    };
+    let placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        showCmd: if maximized {
+            SW_SHOWMAXIMIZED.0
+        } else {
+            SW_SHOWNORMAL.0
+        } as u32,
+        rcNormalPosition: RECT {
+            left: left.saturating_sub(dx),
+            top: top.saturating_sub(dy),
+            right: right.saturating_sub(dx),
+            bottom: bottom.saturating_sub(dy),
+        },
+        ..Default::default()
+    };
+    let hwnd = HWND(handle as *mut _);
+    let before = unsafe { GetDpiForWindow(hwnd) };
+    if unsafe { SetWindowPlacement(hwnd, &placement) }.is_ok()
+        && unsafe { GetDpiForWindow(hwnd) } != before
+    {
+        // GPUI applies the DPI change's suggested resize synchronously when
+        // Windows first moves the HWND. The saved physical size is already
+        // scaled for the destination, so apply it once at the destination DPI.
+        let _ = unsafe { SetWindowPlacement(hwnd, &placement) };
+    }
+}
+
 pub fn install(handle: isize) -> anyhow::Result<()> {
     let hwnd = HWND(handle as *mut _);
     anyhow::ensure!(

@@ -4,7 +4,7 @@ A native Windows file manager built with **Rust and GPUI**, without a browser or
 
 [中文](README.md) · [Downloads](https://github.com/Mingcodeingmiao/rust-explorer/releases) · [Changelog](CHANGELOG.md) · [Known limitations](KNOWN_ISSUES.md)
 
-Version **0.8.14** fixes Send to → Desktop (create shortcut). [Release notes (Chinese)](docs/v0.8.14.md)
+Version **0.8.15** preserves selection on folder refresh, fixes the Notepad++ menu command and secondary-monitor window placement, and improves icon, thumbnail, and inactive-tab caching. [Release notes (Chinese)](docs/v0.8.15.md)
 
 > [!WARNING]
 > **Windows native context menus still have known issues and are not fully fixed.** Some Windows 10 environments may still show inconsistent light/dark styling for file menus. Behavior varies with Windows versions and installed Shell extensions. This is an incremental update, not a complete context-menu fix.

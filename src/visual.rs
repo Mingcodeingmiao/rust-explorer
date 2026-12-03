@@ -71,6 +71,8 @@ impl ImageCache for ThumbnailImages {
         result
     }
 }
+const ICON_MEMORY_LIMIT: usize = 2048;
+
 struct Icons {
     images: HashMap<IconRequest, Option<Arc<Image>>>,
     /// Last resolved picture per (path, directory, pixels). A volume refresh bumps
@@ -141,7 +143,10 @@ impl Icons {
     }
     fn get(&mut self, mut key: IconRequest) -> Option<Arc<Image>> {
         key.epoch = key.epoch.wrapping_add(self.generation << 32);
-        if self.images.len() >= 2048 && !self.images.contains_key(&key) {
+        if let Some(image) = self.images.get(&key) {
+            return image.clone();
+        }
+        if self.images.len() >= ICON_MEMORY_LIMIT {
             self.images.clear();
             self.failures.clear();
             self.retrying.clear();
@@ -172,9 +177,6 @@ impl Icons {
                     || old.epoch == key.epoch
             });
         }
-        if let Some(path) = self.images.get(&key) {
-            return path.clone();
-        }
         // Disk cache lookup is performed by the icon worker, not during layout.
         self.images.insert(key.clone(), previous.clone());
         self.request(key);
@@ -182,21 +184,21 @@ impl Icons {
     }
     /// Queue icons for the whole folder without blocking: used to have every
     /// executable/shortcut icon ready before the user scrolls to it.
-    fn prefetch(&mut self, keys: Vec<IconRequest>) {
-        let mut pending = Vec::new();
-        for key in keys {
-            if self.images.contains_key(&key) || self.failures.contains_key(&key) {
-                continue;
+    fn prefetch(&mut self, keys: impl IntoIterator<Item = IconRequest>) -> Vec<IconRequest> {
+        let mut tracked = Vec::new();
+        for key in keys.into_iter().take(ICON_MEMORY_LIMIT / 2) {
+            if self.images.len() >= ICON_MEMORY_LIMIT / 2 {
+                break;
             }
-            pending.push(key);
-        }
-        for key in pending {
-            if self.images.contains_key(&key) {
-                continue;
+            let mut request = key.clone();
+            request.epoch = request.epoch.wrapping_add(self.generation << 32);
+            if !self.images.contains_key(&request) {
+                self.images.insert(request.clone(), None);
+                self.request(request);
             }
-            self.images.insert(key.clone(), None);
-            self.request(key);
+            tracked.push(key);
         }
+        tracked
     }
     fn request(&self, key: IconRequest) {
         let priority = key.name != "file"
@@ -267,8 +269,8 @@ pub fn clear_cache() {
 }
 /// Resolve these icons in the background. Visible rows still jump the queue, but a
 /// folder's executables and shortcuts are ready before they are scrolled to.
-pub fn prefetch_icons(keys: Vec<IconRequest>) {
-    ICONS.with(|icons| icons.borrow_mut().prefetch(keys));
+pub fn prefetch_icons(keys: impl IntoIterator<Item = IconRequest>) -> Vec<IconRequest> {
+    ICONS.with(|icons| icons.borrow_mut().prefetch(keys))
 }
 /// How many of these icon requests already have a resolved bitmap. Used for the
 /// status bar progress next to the thumbnail counter.
@@ -308,10 +310,16 @@ pub fn drain() -> bool {
     let artwork_changed = native_assets::poll_folder_artwork();
     ICONS.with(|v| {
         let mut v = v.borrow_mut();
-        let results: Vec<_> = v.results.try_iter().collect();
-        let changed = results.iter().any(|(_, p)| p.is_some());
+        let results: Vec<_> = v.results.try_iter().take(128).collect();
+        let mut changed = false;
         for (k, p) in results {
             v.retrying.remove(&k);
+            // Evicted requests may finish after clearing or replacing icons.
+            // Do not reinsert them or accumulate failure records.
+            if !v.images.contains_key(&k) {
+                continue;
+            }
+            changed |= p.is_some();
             let image = p.as_deref().and_then(png_image);
             if image.is_none() {
                 let count = v

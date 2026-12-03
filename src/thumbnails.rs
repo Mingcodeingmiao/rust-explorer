@@ -2,7 +2,7 @@
 use crate::fs::Entry;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
@@ -140,6 +140,8 @@ struct State {
     /// served from `pending` first and are excluded here.
     prefetch: VecDeque<Key>,
     cache: HashMap<Key, Cached>,
+    cache_bytes: usize,
+    cache_order: BTreeMap<u64, Key>,
     /// One slot per worker thread: the key it is generating and its cancel flag.
     active: Vec<Option<(Key, Arc<AtomicBool>)>>,
     /// A Shell namespace item (portable device, recycled file) is generated
@@ -198,6 +200,7 @@ impl State {
         }
         self.visible_set = keys.iter().cloned().collect();
         self.visible = keys;
+        self.prune();
         self.updated = Some(Instant::now());
         // Scrolling only reorders work: rows that left the viewport stay in the
         // eager prefetch queue instead of being cancelled, so scrolling back is
@@ -302,29 +305,46 @@ impl State {
             self.shell_busy = false;
         }
     }
+    fn insert_cache(&mut self, key: Key, mut value: Cached) {
+        self.clock += 1;
+        value.used = self.clock;
+        if value.image.is_some() {
+            self.cache_bytes += key.cost();
+        }
+        self.cache_order.insert(value.used, key.clone());
+        if let Some(old) = self.cache.insert(key.clone(), value) {
+            self.cache_order.remove(&old.used);
+            if old.image.is_some() {
+                self.cache_bytes -= key.cost();
+            }
+        }
+    }
+
+    fn touch_cache(&mut self, key: &Key, used: u64) -> Option<Arc<[u8]>> {
+        let cached = self.cache.get_mut(key)?;
+        self.cache_order.remove(&cached.used);
+        self.cache_order.insert(used, key.clone());
+        cached.used = used;
+        cached.image.clone()
+    }
+
     fn prune(&mut self) {
-        let mut bytes: usize = self
-            .cache
-            .iter()
-            .filter(|(_, value)| value.image.is_some())
-            .map(|(key, _)| key.cost())
-            .sum();
-        while self.cache.len() > MAX_CACHE || bytes > CACHE_BYTES {
-            let Some(key) = self
-                .cache
+        while self.cache.len() > MAX_CACHE || self.cache_bytes > CACHE_BYTES {
+            let Some((&used, key)) = self
+                .cache_order
                 .iter()
-                .filter(|(key, _)| !self.visible_set.contains(key))
-                .min_by_key(|(_, value)| value.used)
-                .map(|(key, _)| key.clone())
+                .find(|(_, key)| !self.visible_set.contains(*key))
             else {
                 break;
             };
+            let key = key.clone();
+            self.cache_order.remove(&used);
             if self
                 .cache
                 .remove(&key)
                 .is_some_and(|value| value.image.is_some())
             {
-                bytes = bytes.saturating_sub(key.cost());
+                self.cache_bytes -= key.cost();
             }
         }
     }
@@ -445,15 +465,13 @@ fn run_worker(shared: Arc<Shared>, index: usize) {
             if image.is_none() && is_shell(&key) {
                 continue;
             }
-            state.clock += 1;
-            let used = state.clock;
             let changed = image.is_some();
-            state.cache.insert(
+            state.insert_cache(
                 key,
                 Cached {
                     image,
                     presentation,
-                    used,
+                    used: 0,
                 },
             );
             state.prune();
@@ -520,9 +538,7 @@ impl Loader {
                 .max_by_key(|old| old.shortcut_epoch)
                 .cloned()?
         };
-        let cached = state.cache.get_mut(&lookup)?;
-        cached.used = used;
-        cached.image.clone()
+        state.touch_cache(&lookup, used)
     }
     pub fn changed(&self) -> bool {
         self.shared.changed.swap(false, Ordering::AcqRel)
@@ -768,7 +784,7 @@ mod tests {
         state.set_visible((0..2000).map(key).collect());
         assert_eq!(state.pending.len(), MAX_VISIBLE);
         for n in 0..1000 {
-            state.cache.insert(
+            state.insert_cache(
                 key(n),
                 Cached {
                     image: None,
@@ -780,6 +796,29 @@ mod tests {
         state.set_visible(vec![]);
         state.prune();
         assert_eq!(state.cache.len(), MAX_CACHE);
+        assert_eq!(state.cache_order.len(), MAX_CACHE);
+        assert!(state.cache.contains_key(&key(999)));
+        assert!(!state.cache.contains_key(&key(0)));
+        let cached_key = key(999);
+        state.insert_cache(
+            cached_key.clone(),
+            Cached {
+                image: Some(Arc::from([1u8])),
+                presentation: Presentation::default(),
+                used: 0,
+            },
+        );
+        assert_eq!(state.cache_bytes, cached_key.cost());
+        state.insert_cache(
+            cached_key,
+            Cached {
+                image: None,
+                presentation: Presentation::default(),
+                used: 0,
+            },
+        );
+        assert_eq!(state.cache_bytes, 0);
+        assert_eq!(state.cache_order.len(), MAX_CACHE);
     }
     #[test]
     fn repeated_paints_do_not_postpone_decode_and_failures_are_not_requeued() {
@@ -788,7 +827,7 @@ mod tests {
         let settled = state.updated;
         state.set_visible(vec![key(1)]);
         assert_eq!(state.updated, settled);
-        state.cache.insert(
+        state.insert_cache(
             key(1),
             Cached {
                 image: None,

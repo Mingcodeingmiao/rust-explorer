@@ -288,11 +288,16 @@ impl Render for TabGhost {
     }
 }
 
-fn restored_window_bounds(cx: &App) -> WindowBounds {
-    let saved = cx.try_global::<SharedSettings>().map_or_else(
+fn saved_window_placement(cx: &App) -> Option<rust_explorer::settings::WindowPlacement> {
+    cx.try_global::<SharedSettings>().map_or_else(
         || Settings::load().window_placement,
         |settings| settings.0.window_placement,
-    );
+    )
+}
+fn restored_window_bounds(
+    saved: Option<rust_explorer::settings::WindowPlacement>,
+    cx: &App,
+) -> (WindowBounds, Option<DisplayId>) {
     if let Some(saved) = saved
         && [saved.x, saved.y, saved.width, saved.height]
             .into_iter()
@@ -304,24 +309,45 @@ fn restored_window_bounds(cx: &App) -> WindowBounds {
             point(px(saved.x), px(saved.y)),
             size(px(saved.width), px(saved.height)),
         );
-        // Require a usable portion of the title bar on an attached display.
-        let visible = cx.displays().iter().any(|display| {
-            let screen = display.bounds();
-            let left = bounds.origin.x.max(screen.origin.x);
-            let right = bounds.right().min(screen.right());
-            right - left >= px(80.)
-                && bounds.origin.y >= screen.origin.y
-                && bounds.origin.y + px(32.) <= screen.bottom()
-        });
-        if visible {
-            return if saved.maximized {
+        // GPUI creates on the primary monitor unless a display is supplied,
+        // even when the saved bounds belong to another display.
+        let displays = cx.displays();
+        let eligible = |display: &&std::rc::Rc<dyn PlatformDisplay>| {
+            display.bounds().contains(&bounds.center())
+        };
+        let target = displays
+            .iter()
+            .filter(eligible)
+            .find(|display| {
+                saved.display_uuid.is_some()
+                    && display.uuid().ok().map(|uuid| *uuid.as_bytes()) == saved.display_uuid
+            })
+            .or_else(|| {
+                displays.iter().filter(eligible).max_by(|a, b| {
+                    let overlap = |display: &dyn PlatformDisplay| {
+                        let screen = display.bounds();
+                        let width = bounds.right().min(screen.right())
+                            - bounds.origin.x.max(screen.origin.x);
+                        let height = bounds.bottom().min(screen.bottom())
+                            - bounds.origin.y.max(screen.origin.y);
+                        f32::from(width) * f32::from(height)
+                    };
+                    overlap(a.as_ref()).total_cmp(&overlap(b.as_ref()))
+                })
+            });
+        if let Some(display) = target {
+            let bounds = if saved.maximized {
                 WindowBounds::Maximized(bounds)
             } else {
                 WindowBounds::Windowed(bounds)
             };
+            return (bounds, Some(display.id()));
         }
     }
-    WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(800.)), cx))
+    (
+        WindowBounds::Windowed(Bounds::centered(None, size(px(1280.), px(800.)), cx)),
+        None,
+    )
 }
 
 pub(super) fn remember_window_placement(window: &Window, cx: &mut App) {
@@ -336,6 +362,10 @@ pub(super) fn remember_window_placement(window: &Window, cx: &mut App) {
         width: f32::from(bounds.size.width),
         height: f32::from(bounds.size.height),
         maximized,
+        display_uuid: window
+            .display(cx)
+            .and_then(|display| display.uuid().ok().map(|uuid| *uuid.as_bytes())),
+        screen_rect: native_hwnd(window).and_then(rust_explorer::window_frame::screen_placement),
     };
     let before = cx.global::<SharedSettings>().0.clone();
     if before.window_placement != Some(placement) {
@@ -357,11 +387,22 @@ pub(super) fn open_explorer_request(
     launch: Option<rust_explorer::launch_request::LaunchRequest>,
     cx: &mut App,
 ) -> anyhow::Result<WindowHandle<Explorer>> {
-    let bounds = restored_window_bounds(cx);
+    let placement = saved_window_placement(cx);
+    let (bounds, display_id) = restored_window_bounds(placement, cx);
+    let native_placement = placement.and_then(|saved| {
+        let rect = saved.screen_rect.or_else(|| {
+            rust_explorer::window_frame::legacy_screen_placement(
+                u32::from(display_id?),
+                [saved.x, saved.y, saved.width, saved.height],
+            )
+        })?;
+        Some((rect, saved.maximized))
+    });
     let external = launch.is_some();
     let handle = cx.open_window(
         WindowOptions {
             window_bounds: Some(bounds),
+            display_id,
             window_min_size: Some(size(px(640.), px(400.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(format!("Rust Explorer {}", env!("CARGO_PKG_VERSION")).into()),
@@ -406,12 +447,19 @@ pub(super) fn open_explorer_request(
             view
         },
     )?;
-    if external {
+    if external || native_placement.is_some() {
         // GPUI applies initial visibility after the constructor closure returns.
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, window, _| {
                 if let Some(hwnd) = native_hwnd(window) {
-                    rust_explorer::instance::reveal_window(hwnd);
+                    if let Some((rect, maximized)) = native_placement {
+                        rust_explorer::window_frame::restore_screen_placement(
+                            hwnd, rect, maximized,
+                        );
+                    }
+                    if external {
+                        rust_explorer::instance::reveal_window(hwnd);
+                    }
                 }
             });
         });
@@ -801,18 +849,13 @@ impl Explorer {
                     pixels,
                 )
             });
-        let keys: Vec<_> = if immediate {
-            // "Load every thumbnail when the folder opens" also covers the real
-            // per-item icons (executables, shortcuts, drive roots).
-            icons.collect()
+        let limit = if immediate {
+            usize::MAX
         } else {
-            icons
-                .take(rust_explorer::native_assets::ICON_PREFETCH_LIMIT)
-                .collect()
+            rust_explorer::native_assets::ICON_PREFETCH_LIMIT
         };
-        *self.icon_keys.borrow_mut() = keys.clone();
+        *self.icon_keys.borrow_mut() = visual::prefetch_icons(icons.take(limit));
         self.icon_ready_dirty.set(true);
-        visual::prefetch_icons(keys);
     }
     pub(super) fn sync_thumbnails(&self) {
         let enabled = matches!(
