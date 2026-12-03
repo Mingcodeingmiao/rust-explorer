@@ -124,6 +124,7 @@ struct Tab {
 }
 #[derive(Clone)]
 struct TabListing {
+    last_used: Instant,
     path: PathBuf,
     entries: Arc<Vec<Entry>>,
     status: String,
@@ -1340,6 +1341,8 @@ impl Explorer {
                         for changed in this.watch_rx.try_iter() {
                             this.tab_listings
                                 .retain(|_, listing| listing.path != changed);
+                            this.tab_watchers
+                                .retain(|id, _| this.tab_listings.contains_key(id));
                             this.watch_pending |= changed == active_path;
                         }
                         if this.watch_pending
@@ -1746,9 +1749,15 @@ impl Explorer {
         self.sync_search_placeholder(cx);
         self.loading = true;
         self.error = None;
-        self.selected.clear();
-        self.focus_item = None;
-        self.keyboard_cursor = None;
+        let preserve_selection = preserve_viewport
+            && restored.is_none()
+            && (!navigation::is_app_virtual(&path)
+                || !self.tabs[self.active].query.trim().is_empty());
+        if !preserve_selection {
+            self.selected.clear();
+            self.focus_item = None;
+            self.keyboard_cursor = None;
+        }
         if !preserve_viewport {
             self.entries = Arc::new(vec![]);
             self.list_scroll.reset(0);
@@ -1967,6 +1976,21 @@ impl Explorer {
                                 }
                             }
                         }
+                        // Opening a file can trigger a directory notification
+                        // (for example, when the editor saves it). Preserve
+                        // the live selection by path across that refresh.
+                        let selection = preserve_selection.then(|| {
+                            let paths = this
+                                .selected
+                                .iter()
+                                .filter_map(|index| this.entries.get(*index))
+                                .map(|entry| entry.path.clone())
+                                .collect::<std::collections::HashSet<_>>();
+                            let focus = this.focus_item.take();
+                            let cursor = this.keyboard_cursor.take();
+                            (paths, focus, cursor)
+                        });
+                        this.selected.clear();
                         this.entries = Arc::new(entries);
                         if !navigation::is_virtual(&result_path)
                             && this.tabs[this.active].query.is_empty()
@@ -1974,16 +1998,40 @@ impl Explorer {
                             this.tab_listings.insert(
                                 this.tabs[this.active].id,
                                 TabListing {
+                                    last_used: Instant::now(),
                                     path: result_path.clone(),
                                     entries: this.entries.clone(),
                                     status: status.clone(),
                                     options,
                                 },
                             );
+                            this.prune_tab_listings();
                         }
                         this.restore_cached_usage();
                         this.sort_after_usage_change();
                         this.rebuild_rows();
+                        if let Some((paths, focus, cursor)) = selection {
+                            let visible = this.visible_file_indices();
+                            for index in visible {
+                                let path = &this.entries[index].path;
+                                if paths.contains(path) {
+                                    this.selected.insert(index);
+                                }
+                                if focus.as_ref() == Some(path) {
+                                    this.focus_item = Some(path.clone());
+                                    this.anchor = index;
+                                }
+                                if cursor.as_ref() == Some(path) {
+                                    this.keyboard_cursor = Some(path.clone());
+                                }
+                            }
+                            if this.focus_item.is_none() {
+                                if let Some(&index) = this.selected.first() {
+                                    this.anchor = index;
+                                    this.focus_item = Some(this.entries[index].path.clone());
+                                }
+                            }
+                        }
                         if this.reveal_pending {
                             for target in &this.external_reveal {
                                 if let Some(index) =
@@ -2010,6 +2058,9 @@ impl Explorer {
                             }
                         }
                         this.restore_listing_state();
+                        if preserve_selection && !this.selected.is_empty() {
+                            this.load_preview(cx);
+                        }
                         this.status = status;
                         this.watcher = watcher;
                     }
@@ -3538,6 +3589,30 @@ impl Explorer {
         });
         self.switch_tab(self.tabs.len() - 1, cx);
     }
+    fn prune_tab_listings(&mut self) {
+        const BACKGROUND_TABS: usize = 8;
+        const BACKGROUND_ENTRIES: usize = 50_000;
+        let active = self.tabs[self.active].id;
+        let mut background: Vec<_> = self
+            .tab_listings
+            .iter()
+            .filter(|(id, _)| **id != active)
+            .map(|(&id, listing)| (id, listing.last_used, listing.entries.len()))
+            .collect();
+        background.sort_unstable_by_key(|(id, used, _)| (std::cmp::Reverse(*used), *id));
+        let (mut tabs, mut entries) = (0, 0);
+        for (id, _, len) in background {
+            if tabs >= BACKGROUND_TABS || len > BACKGROUND_ENTRIES - entries {
+                self.tab_listings.remove(&id);
+            } else {
+                tabs += 1;
+                entries += len;
+            }
+        }
+        self.tab_watchers
+            .retain(|id, _| self.tab_listings.contains_key(id));
+    }
+
     fn switch_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.tabs.len() {
             return;
@@ -3545,8 +3620,14 @@ impl Explorer {
         if index == self.active {
             return;
         }
-        if let Some(watcher) = self.watcher.take() {
-            self.tab_watchers.insert(self.tabs[self.active].id, watcher);
+        let outgoing = self.tabs[self.active].id;
+        if let Some(listing) = self.tab_listings.get_mut(&outgoing) {
+            listing.last_used = Instant::now();
+            if let Some(watcher) = self.watcher.take() {
+                self.tab_watchers.insert(outgoing, watcher);
+            }
+        } else {
+            self.watcher = None;
         }
         // Save the outgoing tab before changing `dir()`/`active`.
         self.remember_history_state();
@@ -3581,6 +3662,7 @@ impl Explorer {
         }
         self.restoring_tab = true;
         self.reload(cx);
+        self.prune_tab_listings();
     }
     fn close_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.tabs.len() == 1 {

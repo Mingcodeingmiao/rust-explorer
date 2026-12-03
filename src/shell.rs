@@ -1364,6 +1364,24 @@ mod protocol_tests {
         );
         // Extensions without GetCommandString fall back to the recorded ordinal.
         assert_eq!(choose_candidate(&duplicates, 1, ""), Some(1));
+        assert_eq!(
+            normalized_menu_title("Edit with &Notepad++"),
+            "EditwithNotepad++"
+        );
+        assert_ne!(
+            normalized_menu_title("Notepad++"),
+            normalized_menu_title("Notepad")
+        );
+        assert_eq!(choose_candidate(&[candidate("")], 0, "notepad++"), Some(0));
+        assert_eq!(choose_candidate(&[candidate("")], 1, "notepad++"), None);
+        assert_eq!(
+            choose_candidate(&[candidate("other")], 0, "notepad++"),
+            None
+        );
+        assert_eq!(
+            choose_candidate(&[candidate(""), candidate("")], 0, "notepad++"),
+            None
+        );
         // A changed or differently named sibling must not be invoked silently.
         assert_eq!(choose_candidate(&duplicates, 0, "different"), None);
         assert_eq!(
@@ -2897,7 +2915,16 @@ fn choose_candidate(
         .iter()
         .enumerate()
         .filter(|(_, candidate)| candidate.verb == expected_verb);
-    let (index, _) = matching.next()?;
+    let Some((index, _)) = matching.next() else {
+        // Some extensions only report the canonical verb in the displayed
+        // menu. The unique same-title leaf remains safe when the rebuilt
+        // handler supplies no verb, but a conflicting verb is not a match.
+        return (ordinal == 0
+            && candidates.len() == 1
+            && candidates[0].verb.is_empty()
+            && candidates[0].submenu.is_invalid())
+        .then_some(0);
+    };
     if matching.next().is_none() {
         return Some(index);
     }

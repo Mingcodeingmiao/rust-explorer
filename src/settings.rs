@@ -211,6 +211,10 @@ pub struct WindowPlacement {
     pub width: f32,
     pub height: f32,
     pub maximized: bool,
+    #[serde(default)]
+    pub display_uuid: Option<[u8; 16]>,
+    #[serde(default)]
+    pub screen_rect: Option<[i32; 4]>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
