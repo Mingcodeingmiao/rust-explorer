@@ -17,6 +17,29 @@ pub(super) fn native_hwnd(window: &Window) -> Option<isize> {
     }
 }
 
+pub(super) fn restore_menu_keyboard_focus(window: &Window) {
+    use windows::Win32::{
+        Foundation::HWND,
+        UI::{
+            Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled, SetFocus},
+            WindowsAndMessaging::GetForegroundWindow,
+        },
+    };
+    if let Some(handle) = native_hwnd(window) {
+        let hwnd = HWND(handle as *mut _);
+        // The temporary STA menu window may leave the GUI queue without
+        // focus. Preserve an existing focus target or a newly opened dialog.
+        unsafe {
+            if GetForegroundWindow() == hwnd
+                && GetFocus().is_invalid()
+                && IsWindowEnabled(hwnd).as_bool()
+            {
+                let _ = SetFocus(Some(hwnd));
+            }
+        }
+    }
+}
+
 fn set_application_icon(handle: isize) {
     use windows::{
         Win32::{
@@ -413,7 +436,13 @@ pub(super) fn open_explorer_request(
         },
         move |w, cx| {
             let view = cx.new(|cx| Explorer::new(w, launch, cx));
-            w.on_window_should_close(cx, |window, cx| {
+            let closing_view = view.downgrade();
+            w.on_window_should_close(cx, move |window, cx| {
+                if let Some(view) = closing_view.upgrade()
+                    && let Some(menu) = &view.read(cx).system_menu_dismissal
+                {
+                    menu.dismiss();
+                }
                 remember_window_placement(window, cx);
                 true
             });
@@ -710,7 +739,7 @@ impl Explorer {
             && !self.volume_busy
             && !self.computer_name_busy
             && !self.quick_access_busy
-            && !self.system_menu_active
+            && self.system_menu_dismissal.is_none()
             && self.dialog.is_none()
             && self.native_file_drag.is_none()
             && self.right_file_drag.is_none()
@@ -2284,19 +2313,19 @@ impl Explorer {
         }
         self.rows
             .iter()
-            .flat_map(|row| match row {
-                DisplayRow::Items(items) => items.clone(),
-                DisplayRow::List(cells) => cells
-                    .iter()
-                    .filter_map(|cell| {
-                        if let ListCell::File(index) = cell {
-                            Some(*index)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect(),
-                _ => Vec::new(),
+            .flat_map(|row| {
+                let (items, cells) = match row {
+                    DisplayRow::Items(items) => (items.as_slice(), &[][..]),
+                    DisplayRow::List(cells) => (&[][..], cells.as_slice()),
+                    _ => (&[][..], &[][..]),
+                };
+                items.iter().copied().chain(cells.iter().filter_map(|cell| {
+                    if let ListCell::File(index) = cell {
+                        Some(*index)
+                    } else {
+                        None
+                    }
+                }))
             })
             .collect()
     }
@@ -3804,6 +3833,8 @@ impl Explorer {
                     v.rename_token += 1;
                     if !v.selected.contains(&index) {
                         v.select(index, false, false, w, cx);
+                    } else {
+                        w.focus(&v.focus);
                     }
                     if e.modifiers.shift {
                         v.system_menu(cx);
@@ -5570,7 +5601,8 @@ impl Explorer {
             match serde_json::from_str::<shell::Request>(payload) {
                 Ok(
                     request @ (shell::Request::InvokeVerb { .. }
-                    | shell::Request::InvokeRegistered { .. }),
+                    | shell::Request::InvokeRegistered { .. }
+                    | shell::Request::QuickAccessPin { .. }),
                 ) => self.run_shell(request, cx),
                 _ => self.error = Some(rust_explorer::i18n::text("无效的系统菜单操作").into()),
             }
@@ -6015,7 +6047,7 @@ impl Explorer {
                                 y,
                                 dark: self.theme.dark,
                                 expanded: self.tree_is_open(&path),
-                                owner: shell::active_window_owner(),
+                                owner: self.menu_owner,
                             },
                             cx,
                         );
@@ -6054,7 +6086,7 @@ impl Explorer {
                                 redo: !self.redo_stack.is_empty(),
                                 can_paste: false,
                                 quick_access_pinned,
-                                owner: shell::active_window_owner(),
+                                owner: self.menu_owner,
                             },
                             cx,
                         );

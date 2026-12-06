@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=resources/app.rc");
     println!("cargo:rerun-if-changed=resources/app.manifest");
     println!("cargo:rerun-if-changed=resources/app-icon/rust-explorer.ico");
@@ -36,8 +37,28 @@ fn main() {
         // STATUS_ENTRYPOINT_NOT_FOUND on the `TaskDialogIndirect` import that gpui
         // pulls in; combining `compile` with an extra all-target link argument
         // duplicates the manifest and makes the linker report a .rsrc merge failure.
-        embed_resource::compile_for_everything("resources/app.rc", embed_resource::NONE)
-            .manifest_required()
-            .expect("Failed to embed the Windows application manifest");
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+        let parts = [
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR"),
+            env!("CARGO_PKG_VERSION_PATCH"),
+            "0",
+        ];
+        std::fs::write(
+            out.join("app-version.h"),
+            format!(
+                "#define RE_VERSION {}\n#define RE_FILE_VERSION \"{}\"\n#define RE_PRODUCT_VERSION \"{}\"\n",
+                parts.join(","),
+                parts.join("."),
+                env!("CARGO_PKG_VERSION")
+            ),
+        )
+        .expect("Failed to generate Windows version information");
+        embed_resource::compile_for_everything(
+            "resources/app.rc",
+            embed_resource::ParamsIncludeDirs([out]),
+        )
+        .manifest_required()
+        .expect("Failed to embed the Windows application manifest");
     }
 }
