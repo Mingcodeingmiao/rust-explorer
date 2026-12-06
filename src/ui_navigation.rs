@@ -122,7 +122,7 @@ impl Explorer {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if self.system_menu_active || shell::menu_active() {
+        if self.system_menu_dismissal.is_some() || shell::menu_active() {
             return;
         }
         rust_explorer::file_tip::hide_current();
@@ -140,7 +140,7 @@ impl Explorer {
                     y,
                     dark: self.theme.dark,
                     expanded: self.tree_is_open(&path),
-                    owner: shell::active_window_owner(),
+                    owner: self.menu_owner,
                 },
                 cx,
             );
@@ -185,7 +185,7 @@ impl Explorer {
                     redo: !self.redo_stack.is_empty(),
                     can_paste: false,
                     quick_access_pinned,
-                    owner: shell::active_window_owner(),
+                    owner: self.menu_owner,
                 },
                 cx,
             );

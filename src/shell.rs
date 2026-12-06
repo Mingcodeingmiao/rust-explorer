@@ -265,7 +265,11 @@ impl Drop for Cancellation {
 ///
 /// 历史教训：0.7.6 之后的一次"系统操作可取消"改动曾把菜单也并入 one-shot，导致右键
 /// 菜单从 40–80 ms 退化到接近 1 秒。请勿再次合并这两类请求。
-pub fn execute_controlled(request: Request, control: OperationControl) -> Result<String> {
+pub fn execute_controlled(
+    request: Request,
+    control: OperationControl,
+    menu_dismissal: Option<MenuDismissal>,
+) -> Result<String> {
     // Menus stay on the in-process path added in 0.7.5 (see the warning above).
     if is_menu_request(&request) {
         if cfg!(feature = "desktop") {
@@ -276,7 +280,7 @@ pub fn execute_controlled(request: Request, control: OperationControl) -> Result
             );
         }
         menu_trace("menu: in-process (cancellable operations keep their helper)");
-        return execute_output(request);
+        return execute_output_with_menu(request, menu_dismissal);
     }
     // Every other user-facing Shell operation is killable without terminating a GUI
     // thread. A helper owns its popup; never create cross-process child windows.
@@ -571,6 +575,45 @@ static MENU_HOST: std::sync::Mutex<Option<MenuHost>> = std::sync::Mutex::new(Non
 /// True while a native menu request is in flight. The hover card is a topmost
 /// window; it must not be created or shown while a menu is on screen.
 static MENU_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[derive(Clone, Default)]
+pub struct MenuDismissal(std::sync::Arc<std::sync::Mutex<MenuDismissalState>>);
+
+#[derive(Default)]
+struct MenuDismissalState {
+    dismissed: bool,
+    popup_owner: Option<isize>,
+}
+
+thread_local! {
+    static MENU_DISMISSAL: RefCell<Option<MenuDismissal>> = const { RefCell::new(None) };
+}
+
+impl MenuDismissal {
+    pub fn dismiss(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.dismissed = true;
+        // EndMenu belongs to the thread tracking the popup.
+        if let Some(owner) = state.popup_owner {
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(owner as *mut _)),
+                    WM_CANCELMODE,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+    }
+
+    fn begin_tracking(&self, owner: HWND) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.dismissed {
+            return false;
+        }
+        state.popup_owner = Some(owner.0 as isize);
+        true
+    }
+}
 pub fn menu_active() -> bool {
     MENU_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -966,11 +1009,15 @@ fn execute_menu_output(request: Request) -> Result<String> {
     execute_one_shot(request)
 }
 pub fn execute_output(request: Request) -> Result<String> {
+    execute_output_with_menu(request, None)
+}
+
+fn execute_output_with_menu(request: Request, dismissal: Option<MenuDismissal>) -> Result<String> {
     if is_menu_request(&request) {
         // ⚠️ 不要删除这个分支：菜单必须在应用进程内显示（见 execute_controlled 的警告）。
         // 只有没有 owner 的旧式/CLI 调用才会退回 helper。
         if menu_owner(&request).is_some() {
-            return execute_menu_in_process(request);
+            return execute_menu_in_process(request, dismissal);
         }
         return execute_menu_output(request);
     }
@@ -988,8 +1035,17 @@ fn menu_owner(request: &Request) -> Option<HWND> {
 
 /// GPUI's shared workers may already be MTA. Never change their apartment or
 /// ignore RPC_E_CHANGED_MODE: create the menu and all its COM objects on a fresh STA.
-fn execute_menu_in_process(request: Request) -> Result<String> {
-    on_menu_sta(move || execute_menu_on_sta(request))
+fn execute_menu_in_process(request: Request, dismissal: Option<MenuDismissal>) -> Result<String> {
+    on_menu_sta(move || {
+        if dismissal
+            .as_ref()
+            .is_some_and(|menu| menu.0.lock().unwrap().dismissed)
+        {
+            return Ok(String::new());
+        }
+        MENU_DISMISSAL.with(|slot| slot.replace(dismissal));
+        execute_menu_on_sta(request)
+    })
 }
 
 fn on_menu_sta<T: Send + 'static>(
@@ -1293,6 +1349,14 @@ fn execute_one_shot(request: Request) -> Result<String> {
 }
 #[cfg(test)]
 mod protocol_tests {
+    #[test]
+    fn early_menu_dismissal_is_scoped_to_one_request() {
+        let first = super::MenuDismissal::default();
+        let second = super::MenuDismissal::default();
+        first.clone().dismiss();
+        assert!(!first.begin_tracking(super::HWND::default()));
+        assert!(second.begin_tracking(super::HWND::default()));
+    }
     use super::*;
 
     #[test]
@@ -3766,7 +3830,16 @@ fn context_menu_options(
                 false,
             )?
         } else {
-            TrackPopupMenuEx(
+            let dismissal = MENU_DISMISSAL.with(|slot| slot.borrow().clone());
+            if app_owner.is_some() && !IsWindow(Some(hwnd)).as_bool()
+                || dismissal
+                    .as_ref()
+                    .is_some_and(|state| !state.begin_tracking(hwnd))
+            {
+                menu_trace("host: skipped dismissed menu before tracking");
+                return Ok(output);
+            }
+            let command = TrackPopupMenuEx(
                 popup.0,
                 (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
                 x,
@@ -3774,7 +3847,11 @@ fn context_menu_options(
                 hwnd,
                 None,
             )
-            .0 as u32
+            .0 as u32;
+            if let Some(state) = dismissal {
+                state.0.lock().unwrap().popup_owner = None;
+            }
+            command
         };
         menu_trace(format!(
             "host: menu returned command {command} after {} ms (GetLastError={:?})",
@@ -3835,6 +3912,14 @@ fn context_menu_options(
             if verb == "pintohome" && !computer && paths.len() == 1 {
                 // Route the Quick Access toggle through the canonical verbs so the
                 // pinned state always matches the label the menu showed.
+                if app_owner.is_some() {
+                    let request = Request::QuickAccessPin {
+                        path: paths[0].clone(),
+                        pinned: !quick_access_pinned,
+                    };
+                    emit!("command:shell-verb:{}", serde_json::to_string(&request)?);
+                    return Ok(output);
+                }
                 if crate::quick_access::set_pinned(&paths[0], !quick_access_pinned).is_ok() {
                     emit!(
                         "command:{}",

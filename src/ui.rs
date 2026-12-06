@@ -410,7 +410,8 @@ struct Explorer {
     hidden: bool,
     loading: bool,
     busy: bool,
-    system_menu_active: bool,
+    system_menu_dismissal: Option<shell::MenuDismissal>,
+    menu_owner: u64,
     undo_stack: Vec<rust_explorer::file_history::Transaction>,
     redo_stack: Vec<rust_explorer::file_history::Transaction>,
     pending_mutations: usize,
@@ -461,6 +462,9 @@ struct Explorer {
 }
 impl Drop for Explorer {
     fn drop(&mut self) {
+        if let Some(menu) = &self.system_menu_dismissal {
+            menu.dismiss();
+        }
         if let Some(control) = &self.update_control {
             control.cancel();
         }
@@ -1111,7 +1115,8 @@ impl Explorer {
             descending,
             loading: false,
             busy: false,
-            system_menu_active: false,
+            system_menu_dismissal: None,
+            menu_owner: native_hwnd(window).map_or(0, |hwnd| hwnd as usize as u64),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             pending_mutations: 0,
@@ -2083,6 +2088,9 @@ impl Explorer {
         self.preview_cancel = Arc::new(AtomicBool::new(false));
     }
     fn paths(&self) -> Vec<PathBuf> {
+        if self.selected.is_empty() {
+            return Vec::new();
+        }
         let visible = self.visible_file_indices();
         self.selected
             .iter()
@@ -2555,15 +2563,13 @@ impl Explorer {
         );
         let operation_id = rust_explorer::operations::next_id();
         let control = shell::OperationControl::default();
-        let label = shell::operation_label(&request);
-        let details = operation_details(&request);
         use rust_explorer::operations::{BeginError, Completion, OperationKind};
         // This request only fingerprints an item that was already created. It
         // must not be rejected because another window is undoing its own work.
         let recording_created = matches!(&request, shell::Request::RecordCreated { .. });
         let kind = if history_direction.is_some() {
             OperationKind::History
-        } else if passive || recording_created {
+        } else if passive || recording_created || system_menu {
             OperationKind::ReadOnly
         } else {
             OperationKind::Mutation
@@ -2574,13 +2580,15 @@ impl Explorer {
         if self.replaying_history && mutation_receipt {
             return;
         }
-        if let Err(error) = rust_explorer::operations::try_begin(
-            operation_id,
-            label,
-            details,
-            control.clone(),
-            kind,
-        ) {
+        if !system_menu
+            && let Err(error) = rust_explorer::operations::try_begin(
+                operation_id,
+                shell::operation_label(&request),
+                operation_details(&request),
+                control.clone(),
+                kind,
+            )
+        {
             if error == BeginError::Limit {
                 self.error = Some(
                     rust_explorer::i18n::text("同时运行的系统操作过多，请先停止或关闭现有操作")
@@ -2590,14 +2598,15 @@ impl Explorer {
             cx.notify();
             return;
         }
-        let completion = Completion::new(operation_id);
+        let completion = (!system_menu).then(|| Completion::new(operation_id));
         if mutation_receipt {
             self.pending_mutations += 1;
         } else if kind == OperationKind::History {
             self.replaying_history = true;
         }
+        let menu_dismissal = system_menu.then(shell::MenuDismissal::default);
         if system_menu {
-            self.system_menu_active = true;
+            self.system_menu_dismissal = menu_dismissal.clone();
         }
         if !passive && !concurrent {
             self.busy = true;
@@ -2621,6 +2630,7 @@ impl Explorer {
                     | shell::Request::SharingAccess { .. }
                     | shell::Request::AdvancedShare { .. }
                     | shell::Request::InvokeVerb { .. }
+                    | shell::Request::QuickAccessPin { .. }
                     | shell::Request::Menu { .. }
                     | shell::Request::ThemedMenu { .. }
             );
@@ -2649,8 +2659,12 @@ impl Explorer {
         } else {
             vec![]
         };
+        let quick_access_pin = match &request {
+            shell::Request::QuickAccessPin { pinned, .. } => Some(*pinned),
+            _ => None,
+        };
         let task = cx.background_executor().spawn(async move {
-            let result = shell::execute_controlled(request, control);
+            let result = shell::execute_controlled(request, control, menu_dismissal);
             let mut history = result
                 .as_ref()
                 .ok()
@@ -2671,17 +2685,20 @@ impl Explorer {
                     );
                 }
             }
-            let status = if rust_explorer::operations::stopping(operation_id) {
-                rust_explorer::i18n::text("已停止（请确认部分操作结果）").to_string()
-            } else if let Err(error) = &result {
-                rust_explorer::trf!("失败：{error:#}")
-            } else if let Some(error) = history.as_ref().and_then(|history| history.error.as_ref())
-            {
-                rust_explorer::trf!("失败：{error}")
-            } else {
-                rust_explorer::i18n::text("已完成").to_string()
-            };
-            completion.finish(status);
+            if let Some(completion) = completion {
+                let status = if rust_explorer::operations::stopping(operation_id) {
+                    rust_explorer::i18n::text("已停止（请确认部分操作结果）").to_string()
+                } else if let Err(error) = &result {
+                    rust_explorer::trf!("失败：{error:#}")
+                } else if let Some(error) =
+                    history.as_ref().and_then(|history| history.error.as_ref())
+                {
+                    rust_explorer::trf!("失败：{error}")
+                } else {
+                    rust_explorer::i18n::text("已完成").to_string()
+                };
+                completion.finish(status);
+            }
             (result, history)
         });
         cx.spawn(async move |view, cx| {
@@ -2693,7 +2710,14 @@ impl Explorer {
                     this.replaying_history = false;
                 }
                 if system_menu {
-                    this.system_menu_active = false;
+                    this.system_menu_dismissal = None;
+                    if let Some(own) = this.own_window {
+                        cx.defer(move |cx| {
+                            let _ = own.update(cx, |_, window, _| {
+                                restore_menu_keyboard_focus(window);
+                            });
+                        });
+                    }
                 }
                 if !passive && !concurrent {
                     this.busy = false;
@@ -2865,7 +2889,17 @@ impl Explorer {
                             shell::clear_clipboard();
                         }
                     }
-                    if refresh || native_refresh {
+                    if let Some(pinned) = quick_access_pin {
+                        this.quick_access_tick = Instant::now() - Duration::from_secs(16);
+                        this.refresh_quick_access(cx);
+                        this.status = if pinned {
+                            rust_explorer::i18n::text("已固定到快速访问")
+                        } else {
+                            rust_explorer::i18n::text("已从快速访问取消固定")
+                        }
+                        .into();
+                        cx.notify();
+                    } else if refresh || native_refresh {
                         this.reload(cx);
                     } else {
                         cx.notify();
@@ -2879,7 +2913,7 @@ impl Explorer {
     }
     fn menu(&mut self, cx: &mut Context<Self>) {
         self.menu_action_hover = None;
-        if self.system_menu_active || shell::menu_active() {
+        if self.system_menu_dismissal.is_some() || shell::menu_active() {
             return;
         }
         self.context_origin = RenameSite::List;
@@ -3022,7 +3056,7 @@ impl Explorer {
                 redo: !self.redo_stack.is_empty(),
                 can_paste: self.can_paste(),
                 quick_access_pinned,
-                owner: shell::active_window_owner(),
+                owner: self.menu_owner,
             },
             cx,
         );
@@ -4405,7 +4439,7 @@ impl Render for Explorer {
                 || self.file_drag.is_some()
                 || self.native_file_drag.is_some()
                 || rust_explorer::native_drag::feedback().is_some()
-                || self.system_menu_active,
+                || self.system_menu_dismissal.is_some(),
         );
         self.install_native_drop(window);
         self.file_drop_bounds.borrow_mut().clear();
@@ -4944,6 +4978,10 @@ impl Render for Explorer {
                 v.run_shell(shell::Request::PropertiesMany { paths }, cx);
             }))
             .on_action(cx.listener(|v, _: &Escape, w, cx| {
+                if let Some(menu) = &v.system_menu_dismissal {
+                    menu.dismiss();
+                    return;
+                }
                 v.marquee = None;
                 if v.popup.take().is_some() {
                     v.submenu = None;
