@@ -1,4 +1,8 @@
 //! Give the native top resize border priority over the transparent titlebar.
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     UI::{
@@ -9,6 +13,43 @@ use windows::Win32::{
 };
 
 const SUBCLASS_ID: usize = 0x52584546;
+const WM_APPLY_PLACEMENT: u32 = WM_APP + 0x52;
+
+#[derive(Clone, Copy)]
+struct PendingPlacement {
+    placement: Option<([i32; 4], bool)>,
+    external: bool,
+}
+
+fn pending_placements() -> &'static Mutex<HashMap<isize, PendingPlacement>> {
+    static PENDING: OnceLock<Mutex<HashMap<isize, PendingPlacement>>> = OnceLock::new();
+    PENDING.get_or_init(Default::default)
+}
+
+pub fn schedule_restore_screen_placement(
+    handle: isize,
+    placement: Option<([i32; 4], bool)>,
+    external: bool,
+) {
+    if placement.is_none() && !external {
+        return;
+    }
+    if let Ok(mut pending) = pending_placements().lock() {
+        pending.insert(
+            handle,
+            PendingPlacement {
+                placement,
+                external,
+            },
+        );
+    }
+    let hwnd = HWND(handle as *mut _);
+    if unsafe { PostMessageW(Some(hwnd), WM_APPLY_PLACEMENT, WPARAM(0), LPARAM(0)) }.is_err() {
+        if let Ok(mut pending) = pending_placements().lock() {
+            pending.remove(&handle);
+        }
+    }
+}
 
 fn top_hit(x: i32, y: i32, width: i32, height: i32, frame_x: i32, frame_y: i32) -> Option<u32> {
     if x < 0 || x >= width || y < 0 || y >= height || y >= frame_y {
@@ -91,7 +132,9 @@ pub fn legacy_screen_placement(display_index: u32, bounds: [f32; 4]) -> Option<[
 }
 
 pub fn restore_screen_placement(handle: isize, rect: [i32; 4], maximized: bool) {
-    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
+    use windows::Win32::Graphics::Gdi::{
+        MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MonitorFromRect, MonitorFromWindow,
+    };
     let [left, top, right, bottom] = rect;
     if !(320..=32768).contains(&right.saturating_sub(left))
         || !(240..=32768).contains(&bottom.saturating_sub(top))
@@ -108,22 +151,48 @@ pub fn restore_screen_placement(handle: isize, rect: [i32; 4], maximized: bool) 
     let Some((dx, dy)) = workspace_offset(monitor) else {
         return;
     };
-    let placement = WINDOWPLACEMENT {
-        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-        // Apply the normal placement first. Passing SW_SHOWMAXIMIZED directly
-        // to an HWND that GPUI already created with WindowBounds::Maximized
-        // can leave it marked maximized with a stale top-left rectangle until
-        // the user restores and maximizes it again.
-        showCmd: SW_SHOWNORMAL.0 as u32,
-        rcNormalPosition: RECT {
-            left: left.saturating_sub(dx),
-            top: top.saturating_sub(dy),
-            right: right.saturating_sub(dx),
-            bottom: bottom.saturating_sub(dy),
-        },
-        ..Default::default()
+    let normal_rect = RECT {
+        left: left.saturating_sub(dx),
+        top: top.saturating_sub(dy),
+        right: right.saturating_sub(dx),
+        bottom: bottom.saturating_sub(dy),
     };
     let hwnd = HWND(handle as *mut _);
+    let already_maximized_on_target = maximized
+        && unsafe { IsZoomed(hwnd) }.as_bool()
+        && unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) } == monitor;
+    if already_maximized_on_target {
+        let placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            showCmd: SW_SHOWMAXIMIZED.0 as u32,
+            rcNormalPosition: normal_rect,
+            ..Default::default()
+        };
+        let _ = unsafe { SetWindowPlacement(hwnd, &placement) };
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
+            let width = (client.right - client.left).max(0) as u32;
+            let height = (client.bottom - client.top).max(0) as u32;
+            let size_param = ((height & 0xffff) << 16) | (width & 0xffff);
+            let _ = unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SIZE,
+                    Some(WPARAM(SIZE_MAXIMIZED as usize)),
+                    Some(LPARAM(size_param as isize)),
+                )
+            };
+        }
+        return;
+    }
+    let placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        // Apply the normal placement first when moving monitors or transitioning
+        // into maximized state so rcNormalPosition and DPI settle cleanly.
+        showCmd: SW_SHOWNORMAL.0 as u32,
+        rcNormalPosition: normal_rect,
+        ..Default::default()
+    };
     let before = unsafe { GetDpiForWindow(hwnd) };
     if unsafe { SetWindowPlacement(hwnd, &placement) }.is_ok()
         && unsafe { GetDpiForWindow(hwnd) } != before
@@ -159,8 +228,25 @@ unsafe extern "system" fn frame_proc(
 ) -> LRESULT {
     unsafe {
         if msg == WM_NCDESTROY {
+            if let Ok(mut pending) = pending_placements().lock() {
+                pending.remove(&(hwnd.0 as isize));
+            }
             crate::instance::withdraw(hwnd.0 as isize);
             let _ = RemoveWindowSubclass(hwnd, Some(frame_proc), id);
+        } else if msg == WM_APPLY_PLACEMENT {
+            let pending = pending_placements()
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&(hwnd.0 as isize)));
+            if let Some(pending) = pending {
+                if let Some((rect, maximized)) = pending.placement {
+                    restore_screen_placement(hwnd.0 as isize, rect, maximized);
+                }
+                if pending.external {
+                    crate::instance::reveal_window(hwnd.0 as isize);
+                }
+            }
+            return LRESULT(0);
         } else if msg == WM_COPYDATA {
             return crate::instance::receive(hwnd, lparam);
         } else if matches!(msg, WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK)
