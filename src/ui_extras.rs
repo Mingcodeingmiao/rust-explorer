@@ -5672,7 +5672,7 @@ impl Explorer {
                 } else {
                     let tab = Tab {
                         id: next_tab_id(),
-                        view: built_in_view(&path),
+                        view: built_in_view(&path, self.settings.default_folder_view),
                         history: History::new(path),
                         query: String::new(),
                         global: false,
@@ -5894,7 +5894,7 @@ impl Explorer {
                 if let Some(path) = self.paths().first() {
                     self.tabs.push(Tab {
                         id: next_tab_id(),
-                        view: built_in_view(&path),
+                        view: built_in_view(&path, self.settings.default_folder_view),
                         history: History::new(path.clone()),
                         query: String::new(),
                         global: false,
@@ -5914,7 +5914,7 @@ impl Explorer {
                 for path in folders {
                     let tab = Tab {
                         id: next_tab_id(),
-                        view: built_in_view(&path),
+                        view: built_in_view(&path, self.settings.default_folder_view),
                         history: History::new(path),
                         query: String::new(),
                         global: false,
@@ -5999,7 +5999,7 @@ impl Explorer {
                 if let Some(path) = self.context_target.clone() {
                     self.tabs.push(Tab {
                         id: next_tab_id(),
-                        view: built_in_view(&path),
+                        view: built_in_view(&path, self.settings.default_folder_view),
                         history: History::new(path),
                         query: String::new(),
                         global: false,
@@ -6013,7 +6013,7 @@ impl Explorer {
                     let _ = open_explorer(
                         Some(Tab {
                             id: next_tab_id(),
-                            view: built_in_view(&path),
+                            view: built_in_view(&path, self.settings.default_folder_view),
                             history: History::new(path),
                             query: String::new(),
                             global: false,
@@ -6217,7 +6217,7 @@ impl Explorer {
             "new-window" => {
                 let tab = Tab {
                     id: next_tab_id(),
-                    view: built_in_view(&self.dir()),
+                    view: built_in_view(&self.dir(), self.settings.default_folder_view),
                     history: History::new(self.dir()),
                     query: String::new(),
                     global: false,
@@ -6345,6 +6345,8 @@ impl Explorer {
             }
             self.options_baseline = draft;
             let remember_changed = settings.remember_views != self.settings.remember_views;
+            let default_view_changed =
+                settings.default_folder_view != self.settings.default_folder_view;
             let reload_listing = reset || settings.listing_requires_reload(&self.settings);
             let warm_menu = settings.full_system_menu && !self.settings.full_system_menu;
             let preview_changed = settings.preview != self.settings.preview;
@@ -6363,8 +6365,11 @@ impl Explorer {
             }
             self.hidden = self.settings.hidden;
             self.preview_open = self.settings.preview;
-            if (reset || remember_changed) && self.tabs[self.active].query.trim().is_empty() {
+            if (reset || remember_changed || default_view_changed)
+                && self.tabs[self.active].query.trim().is_empty()
+            {
                 self.apply_listing_defaults(&self.dir(), cx);
+                self.tabs[self.active].view = self.view;
             }
             self.save_settings(cx);
             if reload_listing {
@@ -6840,6 +6845,50 @@ impl Explorer {
                 );
             }
             body = body.child(themes);
+            let mut default_views = div()
+                .flex()
+                .flex_wrap()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2();
+            for (index, (mode, label)) in ViewMode::ALL.iter().enumerate() {
+                let mode = *mode;
+                let selected = settings.default_folder_view == mode;
+                default_views = default_views.child(
+                    button(
+                        SharedString::from(format!("default-view-{index}")),
+                        rust_explorer::i18n::text(label),
+                        t,
+                    )
+                    .flex_shrink_0()
+                    .when(selected, |d| d.bg(rgb(t.selection)))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if let Some(s) = &mut v.options {
+                            s.default_folder_view = mode;
+                        }
+                        cx.notify();
+                    })),
+                );
+            }
+            body = body
+                .child(
+                    div()
+                        .py_2()
+                        .child(rust_explorer::i18n::text("默认查看方式")),
+                )
+                .child(default_views)
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .whitespace_normal()
+                        .text_size(ui(12.))
+                        .text_color(rgb(t.muted))
+                        .child(rust_explorer::i18n::text(
+                            "用于未单独设置查看方式的普通文件夹；已记住的文件夹视图可在下方重置。",
+                        )),
+                );
         }
         if self.options_page == 2 {
             body = body.child(

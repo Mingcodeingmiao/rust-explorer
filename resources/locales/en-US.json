@@ -392,5 +392,7 @@
   "NTFS 目录使用 Everything；其他文件系统使用可取消的文件名搜索。搜索结果显示名称、类型、大小、修改日期和文件夹路径。": "NTFS folders use Everything; other filesystems use cancellable filename search. Results include name, type, size, date modified and folder path.",
   "文件系统名称搜索": "Filesystem name search",
   "界面语言": "Interface language",
-  "请先进入便携设备的内部存储或存储卡": "Open the portable device's internal storage or memory card first."
+  "请先进入便携设备的内部存储或存储卡": "Open the portable device's internal storage or memory card first.",
+  "默认查看方式": "Default view mode",
+  "用于未单独设置查看方式的普通文件夹；已记住的文件夹视图可在下方重置。": "Used for ordinary folders without a saved view; reset remembered folder views below."
 }

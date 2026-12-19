@@ -111,6 +111,24 @@ mod interaction_defaults_tests {
             decoded.thumbnail_cache_directory
         );
     }
+
+    #[test]
+    fn default_folder_view_defaults_to_details_and_round_trips() {
+        let base: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(base.default_folder_view, ViewMode::Details);
+        for (mode, _) in ViewMode::ALL {
+            let mut next = base.clone();
+            next.default_folder_view = mode;
+            let decoded: Settings =
+                serde_json::from_str(&serde_json::to_string(&next).unwrap()).unwrap();
+            assert_eq!(decoded.default_folder_view, mode);
+
+            let mut saved = base.clone();
+            saved.merge_changes(&base, &next);
+            assert_eq!(saved.default_folder_view, mode);
+            assert!(!saved.listing_requires_reload(&base));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +240,8 @@ pub struct WindowPlacement {
 pub struct Settings {
     pub language: String,
     pub view: ViewMode,
+    /// Default view mode for ordinary folders when no per-folder view overrides it.
+    pub default_folder_view: ViewMode,
     pub extensions: bool,
     pub hidden: bool,
     pub protected: bool,
@@ -278,6 +298,7 @@ impl Default for Settings {
         Self {
             language: "en-US".into(),
             view: ViewMode::Details,
+            default_folder_view: ViewMode::Details,
             extensions: true,
             hidden: false,
             protected: false,
@@ -351,6 +372,7 @@ impl Settings {
         replace_changed!(
             language,
             view,
+            default_folder_view,
             extensions,
             hidden,
             protected,

@@ -496,11 +496,11 @@ impl ListingPresentation {
         let fixed_view = rust_explorer::shell_folder::is_recycle_bin_path(path)
             || path.to_string_lossy().starts_with("mtp-root:");
         let view = if fixed_view {
-            built_in_view(path)
+            built_in_view(path, settings.default_folder_view)
         } else {
             saved
                 .and_then(|prefs| prefs.mode)
-                .unwrap_or_else(|| built_in_view(path))
+                .unwrap_or_else(|| built_in_view(path, settings.default_folder_view))
         };
         let computer = volumes::is_computer(path);
         let (sort, descending) = if computer || path == std::path::Path::new("::Network") {
@@ -535,14 +535,13 @@ impl ListingPresentation {
         }
     }
 }
-fn built_in_view(path: &std::path::Path) -> ViewMode {
-    if volumes::is_computer(path) {
+fn built_in_view(path: &std::path::Path, default_view: ViewMode) -> ViewMode {
+    if volumes::is_computer(path) || path.to_string_lossy().starts_with("mtp-root:") {
         ViewMode::Tiles
-    } else if path.to_string_lossy().starts_with("mtp-root:") {
-        ViewMode::Tiles
-    } else {
-        // Explorer's own default for an ordinary folder.
+    } else if rust_explorer::shell_folder::is_recycle_bin_path(path) {
         ViewMode::Details
+    } else {
+        default_view
     }
 }
 
@@ -1448,7 +1447,7 @@ impl Explorer {
         );
         let index = index.unwrap_or_else(|| {
             let folder = request.folder.clone();
-            let view = built_in_view(&folder);
+            let view = built_in_view(&folder, self.settings.default_folder_view);
             self.tabs.push(Tab {
                 id: next_tab_id(),
                 history: History::new(request.folder),
@@ -2329,7 +2328,7 @@ impl Explorer {
         if self.focus_existing_tab(&path, cx) {
             return;
         }
-        let view = built_in_view(&path);
+        let view = built_in_view(&path, self.settings.default_folder_view);
         self.tabs.push(Tab {
             id: next_tab_id(),
             history: History::new(path),
@@ -2380,7 +2379,7 @@ impl Explorer {
             query: String::new(),
             global: false,
             reveal_targets: Vec::new(),
-            view: built_in_view(&path),
+            view: built_in_view(&path, self.settings.default_folder_view),
         };
         match disposition {
             OpenDisposition::Current => self.navigate(path, cx),
@@ -3612,7 +3611,7 @@ impl Explorer {
         } else {
             self.dir()
         };
-        let view = built_in_view(&path);
+        let view = built_in_view(&path, self.settings.default_folder_view);
         self.tabs.push(Tab {
             id: next_tab_id(),
             history: History::new(path),
