@@ -110,11 +110,11 @@ pub fn restore_screen_placement(handle: isize, rect: [i32; 4], maximized: bool) 
     };
     let placement = WINDOWPLACEMENT {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-        showCmd: if maximized {
-            SW_SHOWMAXIMIZED.0
-        } else {
-            SW_SHOWNORMAL.0
-        } as u32,
+        // Apply the normal placement first. Passing SW_SHOWMAXIMIZED directly
+        // to an HWND that GPUI already created with WindowBounds::Maximized
+        // can leave it marked maximized with a stale top-left rectangle until
+        // the user restores and maximizes it again.
+        showCmd: SW_SHOWNORMAL.0 as u32,
         rcNormalPosition: RECT {
             left: left.saturating_sub(dx),
             top: top.saturating_sub(dy),
@@ -132,6 +132,11 @@ pub fn restore_screen_placement(handle: isize, rect: [i32; 4], maximized: bool) 
         // Windows first moves the HWND. The saved physical size is already
         // scaled for the destination, so apply it once at the destination DPI.
         let _ = unsafe { SetWindowPlacement(hwnd, &placement) };
+    }
+    if maximized {
+        // Explicitly maximize after rcNormalPosition is applied so Win32
+        // recomputes the zoomed frame from the target monitor's work area.
+        let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
     }
 }
 
