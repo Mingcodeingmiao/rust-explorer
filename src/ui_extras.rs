@@ -1314,7 +1314,7 @@ impl Explorer {
     }
     pub(super) fn begin_native_drag(
         &mut self,
-        paths: Vec<PathBuf>,
+        paths: Arc<[PathBuf]>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1472,7 +1472,7 @@ impl Explorer {
     }
     pub(super) fn update_file_drag(
         &mut self,
-        paths: Vec<PathBuf>,
+        paths: Arc<[PathBuf]>,
         position: Point<Pixels>,
         modifiers: Modifiers,
         cx: &mut Context<Self>,
@@ -2121,6 +2121,7 @@ impl Explorer {
         ));
         self.thumbnail_viewport.set(None);
         self.rows.clear();
+        self.visible_files.clear();
         self.content_image_present = false;
         if self.filter_folder != self.dir() {
             self.filter_folder = self.dir();
@@ -2279,17 +2280,34 @@ impl Explorer {
         if self.is_home() {
             return;
         }
-        let visible = self.visible_file_indices();
-        let previous = self.selected.len();
-        self.selected.retain(|index| visible.contains(index));
-        if self.selected.len() != previous {
-            self.clear_preview();
+        self.visible_files.clear();
+        self.visible_files.resize(self.entries.len(), false);
+        for row in &self.rows {
+            match row {
+                DisplayRow::Items(items) => {
+                    for &index in items {
+                        self.visible_files[index] = true;
+                    }
+                }
+                DisplayRow::List(cells) => {
+                    for cell in cells {
+                        if let ListCell::File(index) = cell {
+                            self.visible_files[*index] = true;
+                        }
+                    }
+                }
+                DisplayRow::Group { .. } => {}
+            }
         }
+        let visible = &self.visible_files;
+        let previous = self.selected.len();
+        self.selected
+            .retain(|index| visible.get(*index).copied().unwrap_or(false));
         let visible_path = |path: &PathBuf| {
             self.entries
                 .iter()
                 .position(|e| &e.path == path)
-                .is_some_and(|i| visible.contains(&i))
+                .is_some_and(|i| visible[i])
         };
         if self
             .keyboard_cursor
@@ -2305,30 +2323,21 @@ impl Explorer {
         {
             self.focus_item = None;
         }
-        if !visible.contains(&self.anchor) {
+        if !visible.get(self.anchor).copied().unwrap_or(false) {
             self.anchor = self.visible_file_order().first().copied().unwrap_or(0);
+        }
+        if self.selected.len() != previous {
+            self.clear_preview();
         }
     }
     pub(super) fn visible_file_indices(&self) -> BTreeSet<usize> {
         if self.is_home() {
             return (0..self.entries.len()).collect();
         }
-        self.rows
+        self.visible_files
             .iter()
-            .flat_map(|row| {
-                let (items, cells) = match row {
-                    DisplayRow::Items(items) => (items.as_slice(), &[][..]),
-                    DisplayRow::List(cells) => (&[][..], cells.as_slice()),
-                    _ => (&[][..], &[][..]),
-                };
-                items.iter().copied().chain(cells.iter().filter_map(|cell| {
-                    if let ListCell::File(index) = cell {
-                        Some(*index)
-                    } else {
-                        None
-                    }
-                }))
-            })
+            .enumerate()
+            .filter_map(|(index, visible)| visible.then_some(index))
             .collect()
     }
     fn group_is_selected(&self, label: &str) -> bool {
@@ -2430,72 +2439,98 @@ impl Explorer {
             .min();
     }
 
+    pub(super) fn usage_scope(&self) -> disk_usage::Scope {
+        let tab = &self.tabs[self.active];
+        disk_usage::Scope {
+            tab: tab.id,
+            folder: self.dir(),
+            query: tab.query.clone(),
+            global: tab.global && !tab.query.trim().is_empty(),
+        }
+    }
     pub(super) fn start_usage(&mut self, cx: &mut Context<Self>) {
-        if navigation::is_virtual(&self.dir()) || self.view != ViewMode::Details {
+        let scope = self.usage_scope();
+        if navigation::is_virtual(&scope.folder) || self.view != ViewMode::Details {
             return;
         }
-        if self.usage_running {
-            self.usage_cancel.store(true, Ordering::Relaxed);
-            self.usage_revision = self.usage_revision.wrapping_add(1);
+        if self.usage_jobs.contains(&scope) {
+            self.usage_jobs.cancel(scope.tab);
             self.usage_running = false;
+            let was_enabled = self.usage_enabled;
+            if self.restore_cached_usage() || was_enabled != self.usage_enabled {
+                self.sort_after_usage_change();
+                self.rebuild_rows();
+            }
             self.status = rust_explorer::i18n::text("统计已停止；* 表示跳过项目或部分结果").into();
             cx.notify();
             return;
         }
+        if self.loading {
+            return;
+        }
+        let paths = self
+            .entries
+            .iter()
+            .filter(|e| e.directory)
+            .map(|e| e.path.clone())
+            .collect();
+        self.usage_jobs.enqueue(scope, paths);
         self.usage_enabled = true;
         self.usage_running = true;
         self.usage.clear();
         self.usage_expiry = None;
         self.sort_after_usage_change();
         self.rebuild_rows();
-        self.usage_cancel = Arc::new(AtomicBool::new(false));
-        self.usage_revision = self.usage_revision.wrapping_add(1);
-        let cancel = self.usage_cancel.clone();
-        let entries = self.entries.clone();
-        let generation = self.usage_revision;
-        disk_usage::invalidate_paths(
-            entries
-                .iter()
-                .filter(|e| e.directory)
-                .map(|e| e.path.as_path()),
-        );
         self.status = rust_explorer::i18n::text(
             "后台统计当前层目录 · 不跨越联接/挂载点 · * 表示跳过或不完整",
         )
         .into();
-        let task = cx.background_executor().spawn(async move {
-            let mut skipped = 0;
-            let mut hits = 0;
-            for e in entries.iter().filter(|e| e.directory) {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let Some((usage, cached)) = disk_usage::calculate_cached(&e.path, &cancel) else {
-                    continue;
-                };
-                hits += usize::from(cached);
-                skipped += usage.skipped;
-            }
-            (skipped, hits)
-        });
-        cx.spawn(async move |view, cx| {
-            let (skipped, hits) = task.await;
-            let _ = view.update(cx, |v, cx| {
-                if v.usage_revision == generation {
-                    v.usage_running = false;
-                    if v.restore_cached_usage() {
-                        v.sort_after_usage_change();
-                    }
-                    v.status = rust_explorer::trf!(
-                        "大小统计结束 · 缓存命中 {hits} 项（有效期 1 小时） · 跳过 {skipped} 项"
-                    );
-                    v.rebuild_rows();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.run_usage_queue(cx);
         cx.notify();
+    }
+    fn run_usage_queue(&mut self, cx: &mut Context<Self>) {
+        while let Some((scope, paths, cancel)) = self.usage_jobs.take_ready() {
+            let worker_cancel = cancel.clone();
+            let task = cx.background_executor().spawn(async move {
+                if worker_cancel.load(Ordering::Acquire) {
+                    return (0, 0);
+                }
+                disk_usage::invalidate_paths(paths.iter().map(PathBuf::as_path));
+                let mut skipped = 0;
+                let mut hits = 0;
+                for path in paths {
+                    if worker_cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Some((usage, cached)) = disk_usage::calculate_cached(&path, &worker_cancel)
+                    else {
+                        continue;
+                    };
+                    hits += usize::from(cached);
+                    skipped += usage.skipped;
+                }
+                (skipped, hits)
+            });
+            cx.spawn(async move |view, cx| {
+                let (skipped, hits) = task.await;
+                let _ = view.update(cx, |v, cx| {
+                    let current = v.usage_jobs.finish(scope.tab, &cancel);
+                    v.run_usage_queue(cx);
+                    if current && v.usage_scope() == scope {
+                        v.usage_running = false;
+                        if v.restore_cached_usage() {
+                            v.sort_after_usage_change();
+                        }
+                        v.status = rust_explorer::trf!(
+                            "大小统计结束 · 缓存命中 {hits} 项（有效期 1 小时） · 跳过 {skipped} 项"
+                        );
+                        v.rebuild_rows();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
     fn sort_current(&mut self, column: Sort, descending: bool, cx: &mut Context<Self>) {
         self.sort = column;
@@ -2859,6 +2894,11 @@ impl Explorer {
                 source: cx.entity().downgrade(),
                 accepted: Arc::new(AtomicBool::new(false)),
             };
+            let tab_id = tab.id;
+            let drag_ready = self
+                .tab_press
+                .as_ref()
+                .is_some_and(|press| press.id == tab_id && press.drag_ready);
             let sender = self.drag_tx.clone();
             let ghost_name = name.clone();
             let tip_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
@@ -2896,14 +2936,20 @@ impl Explorer {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |v, event: &MouseDownEvent, _, _| {
-                            v.tab_press = Some((index, event.position));
+                            v.tab_press = Some(TabPress {
+                                id: tab_id,
+                                origin: event.position,
+                                started: Instant::now(),
+                                drag_ready: false,
+                            });
                         }),
                     )
-                    .capture_any_mouse_up(cx.listener(move |v, event: &MouseUpEvent, _, _| {
+                    .capture_any_mouse_up(cx.listener(move |v, event: &MouseUpEvent, _, cx| {
                         if event.button == MouseButton::Left
-                            && v.tab_press.is_some_and(|(pressed, _)| pressed == index)
+                            && v.tab_press.as_ref().is_some_and(|press| press.id == tab_id)
                         {
                             v.tab_press = None;
+                            cx.notify();
                         }
                     }))
                     .child(
@@ -2917,11 +2963,23 @@ impl Explorer {
                                             && event.pressed_button == Some(MouseButton::Left)
                                         {
                                             let _ = entity.update(cx, |v, cx| {
-                                                if let Some((pressed, origin)) = v.tab_press {
-                                                    if pressed == index
-                                                        && (event.position - origin).magnitude()
-                                                            < 8.
+                                                if let Some(press) = v.tab_press.as_mut()
+                                                    && press.id == tab_id
+                                                    && !press.drag_ready
+                                                {
+                                                    if press.started.elapsed()
+                                                        < Duration::from_millis(250)
                                                     {
+                                                        press.origin = event.position;
+                                                    } else if (event.position - press.origin)
+                                                        .magnitude()
+                                                        >= 12.
+                                                    {
+                                                        press.drag_ready = true;
+                                                        cx.notify();
+                                                    }
+                                                    // Block a stale drag listener from a previous press.
+                                                    if drag_ready {
                                                         cx.stop_propagation();
                                                     }
                                                 }
@@ -2934,16 +2992,21 @@ impl Explorer {
                         .absolute()
                         .size_0(),
                     )
-                    .on_drag(drag, move |drag, _, _, cx| {
-                        let flag = drag.accepted.clone();
-                        let _ = drag.source.update(cx, |v, _| v.tab_drag = Some(flag));
-                        cx.new(|_| TabGhost {
-                            tab: drag.tab.clone(),
-                            name: ghost_name.clone(),
-                            accepted: drag.accepted.clone(),
-                            width: tab_width,
-                            theme: t,
-                            sender: sender.clone(),
+                    .when(drag_ready, |tab| {
+                        tab.on_drag(drag, move |drag, _, _, cx| {
+                            let flag = drag.accepted.clone();
+                            let _ = drag.source.update(cx, |v, _| {
+                                v.tab_press = None;
+                                v.tab_drag = Some(flag);
+                            });
+                            cx.new(|_| TabGhost {
+                                tab: drag.tab.clone(),
+                                name: ghost_name.clone(),
+                                accepted: drag.accepted.clone(),
+                                width: tab_width,
+                                theme: t,
+                                sender: sender.clone(),
+                            })
                         })
                     })
                     .on_drop(cx.listener(move |v, drag: &DragTab, _, cx| {
@@ -3179,6 +3242,12 @@ impl Explorer {
                         }),
                     )
                     .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, e: &MouseDownEvent, _, _| {
+                            v.left_drag_press = Some(DragPress::new(e.position));
+                        }),
+                    )
                     .on_drop(cx.listener(move |v, drag: &DragColumn, _, cx| {
                         cx.stop_propagation();
                         if let Some(from) = v
@@ -3257,7 +3326,8 @@ impl Explorer {
                                 MouseButton::Left,
                                 cx.listener(move |v, e: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
-                                    v.columns_resize = Some((index, e.position.x.into(), width));
+                                    v.columns_resize =
+                                        Some(ColumnResize::new(index, e.position, width));
                                 }),
                             )
                             .on_click(|_, _, cx| cx.stop_propagation()),
@@ -3354,13 +3424,7 @@ impl Explorer {
         }
         let name = self.displayed_name(e);
         let source = cx.entity().downgrade();
-        let drag = DragFiles {
-            paths: if self.selected.contains(&index) {
-                self.paths()
-            } else {
-                vec![e.path.clone()]
-            },
-        };
+        let drag = DragFiles::new(&e.path);
         let expand = matches!(
             self.view,
             ViewMode::ExtraLarge | ViewMode::Large | ViewMode::Medium
@@ -3382,7 +3446,7 @@ impl Explorer {
             })
             .on_drag(drag, move |drag, _, w, cx| {
                 let _ = source.update(cx, |v, cx| {
-                    v.begin_native_drag(drag.paths.clone(), w, cx);
+                    drag.start(v, w, cx);
                 });
                 cx.new(|_| drag.clone())
             })
@@ -3393,6 +3457,7 @@ impl Explorer {
                     if v.activate_file_item(index, e, cx) {
                         return;
                     }
+                    v.left_drag_press = Some(DragPress::new(e.position));
                     let rename = v.selected.len() == 1
                         && v.selected.contains(&index)
                         && v.selected_at.elapsed() > Duration::from_millis(500)
@@ -3679,25 +3744,35 @@ impl Explorer {
         // an unselected one still requires a text/icon/metadata hit, so
         // right-clicking the empty part of another row keeps the background
         // menu and does not steal the selection.
-        let hit_test = move |v: &Self,
-                             bounds: Bounds<Pixels>,
-                             position: Point<Pixels>,
-                             regions: &[(f32, f32, f32, f32)]| {
-            let local = position - bounds.origin;
-            let (x, y) = (f32::from(local.x) / zoom, f32::from(local.y) / zoom);
-            let (width, height) = (
-                f32::from(bounds.size.width) / zoom,
-                f32::from(bounds.size.height) / zoom,
-            );
-            rust_explorer::layout_metrics::right_click_hits(
-                regions,
-                x,
-                y,
-                width,
-                height,
-                v.selected.contains(&index),
-            )
-        };
+        let hit_path = entry.path.clone();
+        let hit_test = std::rc::Rc::new(
+            move |v: &Self,
+                  bounds: Bounds<Pixels>,
+                  position: Point<Pixels>,
+                  regions: &[(f32, f32, f32, f32)]| {
+                if v.entries
+                    .get(index)
+                    .is_none_or(|entry| entry.path != hit_path)
+                {
+                    return false;
+                }
+                let local = position - bounds.origin;
+                let (x, y) = (f32::from(local.x) / zoom, f32::from(local.y) / zoom);
+                let (width, height) = (
+                    f32::from(bounds.size.width) / zoom,
+                    f32::from(bounds.size.height) / zoom,
+                );
+                rust_explorer::layout_metrics::right_click_hits(
+                    regions,
+                    x,
+                    y,
+                    width,
+                    height,
+                    v.selected.contains(&index),
+                )
+            },
+        );
+        let hit_down = hit_test.clone();
         let tip_suppressed = self.tooltip_suppressed.clone();
         let tip_generation = self.tooltip_generation.clone();
         let generation = self.generation;
@@ -3765,21 +3840,12 @@ impl Explorer {
             .when(entry.hidden, |d| d.opacity(0.5))
             .cursor_default()
             .when(self.inline_rename.is_none(), |d| {
-                d.on_drag(
-                    DragFiles {
-                        paths: if self.selected.contains(&index) {
-                            self.paths()
-                        } else {
-                            vec![entry.path.clone()]
-                        },
-                    },
-                    move |drag, _, w, cx| {
-                        let _ = drag_source.update(cx, |v, cx| {
-                            v.begin_native_drag(drag.paths.clone(), w, cx);
-                        });
-                        cx.new(|_| drag.clone())
-                    },
-                )
+                d.on_drag(DragFiles::new(&entry.path), move |drag, _, w, cx| {
+                    let _ = drag_source.update(cx, |v, cx| {
+                        drag.start(v, w, cx);
+                    });
+                    cx.new(|_| drag.clone())
+                })
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -3788,6 +3854,7 @@ impl Explorer {
                     if v.activate_file_item(index, e, cx) {
                         return;
                     }
+                    v.left_drag_press = Some(DragPress::new(e.position));
                     if v.selected.contains(&index)
                         && !e.modifiers.shift
                         && e.click_count == 1
@@ -3807,21 +3874,15 @@ impl Explorer {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |v, e: &MouseDownEvent, _, cx| {
-                    if !hit_test(v, down_bounds.get(), e.position, &down_regions) {
+                    if !hit_down(v, down_bounds.get(), e.position, &down_regions) {
                         return;
                     }
                     cx.stop_propagation();
                     v.rename_token += 1;
-                    let paths = if v.selected.contains(&index) {
-                        v.paths()
-                    } else {
-                        vec![v.entries[index].path.clone()]
-                    };
                     v.right_file_drag = Some(RightFileDrag {
-                        index,
-                        paths,
-                        start: e.position,
-                        active: false,
+                        source: v.entries[index].path.clone(),
+                        paths: None,
+                        press: DragPress::new(e.position),
                     });
                 }),
             )
@@ -3854,7 +3915,7 @@ impl Explorer {
             row = row
                 .on_drop(cx.listener(move |v, drag: &DragFiles, w, cx| {
                     cx.stop_propagation();
-                    v.confirm_drop(drag.paths.clone(), path.clone(), w.modifiers(), cx);
+                    v.confirm_drop(drag.snapshot(), path.clone(), w.modifiers(), cx);
                 }))
                 .on_drop(cx.listener(move |v, drag: &ExternalPaths, w, cx| {
                     cx.stop_propagation();
@@ -6370,7 +6431,13 @@ impl Explorer {
             if (reset || remember_changed || default_view_changed)
                 && self.tabs[self.active].query.trim().is_empty()
             {
-                self.apply_listing_defaults(&self.dir(), cx);
+                let path = self.dir();
+                if reset || remember_changed {
+                    self.apply_listing_defaults(&path, cx);
+                } else {
+                    // A default view change must preserve the current sort and groups.
+                    self.view = ListingPresentation::resolve(&self.settings, &path, cx).view;
+                }
                 self.tabs[self.active].view = self.view;
             }
             self.save_settings(cx);
@@ -6442,26 +6509,14 @@ impl Explorer {
         let task = cx.background_executor().spawn(async move {
             use windows::{core::PCWSTR, Win32::{Foundation::HWND, UI::WindowsAndMessaging::*}};
             let message = if enable {
-                rust_explorer::i18n::text("将限时试用当前用户的普通文件夹和驱动器默认打开方式。Win+E、此电脑等虚拟页面保持系统行为。\n请先将程序放在固定位置，启用后不要移动或删除。\n未在 120 秒内确认保留，独立恢复进程会自动恢复原样，即使 RE 已退出。\n原始值及独立恢复程序位于本地应用数据目录 RustExplorer\\folder-association。\n是否开始试用？")
+                rust_explorer::i18n::text("将 Rust Explorer 设为当前用户普通文件夹和驱动器的默认打开方式？启用前会备份原关联。请将程序放在固定位置，搬移或卸载前可在这里恢复原样。")
             } else { rust_explorer::i18n::text("恢复启用前的文件夹和驱动器关联？若关联已被其他程序修改，会保留这些修改并报告冲突。") };
             let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
             let title: Vec<u16> = rust_explorer::i18n::text("Rust Explorer — 文件夹关联").encode_utf16().chain(Some(0)).collect();
             let answer = unsafe { MessageBoxW(Some(HWND(hwnd as *mut _)), PCWSTR(message.as_ptr()), PCWSTR(title.as_ptr()), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) };
             if answer != IDYES { return Ok(false); }
             if enable {
-                if rust_explorer::default_browser::enable().map_err(|e| format!("{e:#}"))? {
-                    let keep: Vec<u16> = rust_explorer::i18n::text("临时接管已启用。请在 Windows 资源管理器中双击普通文件夹、驱动器，确认 RE 正常打开。\n是否保留此设置？\n选择“否”或 120 秒内未确认，会自动恢复原样。").encode_utf16().chain(Some(0)).collect();
-                    let answer = unsafe { MessageBoxW(None, PCWSTR(keep.as_ptr()), PCWSTR(title.as_ptr()), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND) };
-                    if answer == IDYES {
-                        if let Err(error) = rust_explorer::default_browser::confirm_trial() {
-                            let detail: Vec<u16> = format!("{error:#}").encode_utf16().chain(Some(0)).collect();
-                            unsafe { MessageBoxW(None, PCWSTR(detail.as_ptr()), PCWSTR(title.as_ptr()), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
-                            return Err(format!("{error:#}"));
-                        }
-                    }
-                    else if rust_explorer::default_browser::trial_pending() { rust_explorer::default_browser::disable().map_err(|e| format!("{e:#}"))?; return Ok(false); }
-                    else { return Ok(false); }
-                }
+                rust_explorer::default_browser::enable().map_err(|e| format!("{e:#}"))?;
             } else { rust_explorer::default_browser::disable().map_err(|e| format!("{e:#}"))?; }
             Ok(true)
         });
@@ -6941,13 +6996,13 @@ impl Explorer {
                 div()
                     .py_2()
                     .text_color(rgb(t.muted))
-                    .child(rust_explorer::i18n::text("默认文件夹（实验性）")),
+                    .child(rust_explorer::i18n::text("默认文件夹浏览器")),
             );
             let status = rust_explorer::default_browser::status()
                 .unwrap_or_else(|e| rust_explorer::trf!("关联状态读取失败：{e:#}"));
-            body = body.child(div().w_full().min_w_0().flex_shrink_0().whitespace_normal().child(rust_explorer::trf!("默认文件夹浏览器（实验性）：{status}。仅普通文件夹和驱动器。先试用 120 秒，确认后保留，超时自动恢复；与下方“应用”独立。")))
+            body = body.child(div().w_full().min_w_0().flex_shrink_0().whitespace_normal().child(rust_explorer::trf!("默认文件夹浏览器：{status}。仅普通文件夹和驱动器。启用后持续生效，可随时恢复原样；与下方“应用”独立。")))
                 .child(div().flex().flex_wrap().gap_2()
-                    .child(button("association-enable", if self.association_busy { rust_explorer::i18n::text("操作中…") } else { rust_explorer::i18n::text("试用默认文件夹浏览器…") }, t).on_click(cx.listener(|v, _, w, cx| v.change_folder_association(true, w, cx))))
+                    .child(button("association-enable", if self.association_busy { rust_explorer::i18n::text("操作中…") } else { rust_explorer::i18n::text("设为默认文件夹浏览器…") }, t).on_click(cx.listener(|v, _, w, cx| v.change_folder_association(true, w, cx))))
                     .child(button("association-restore", rust_explorer::i18n::text("恢复原样…"), t).on_click(cx.listener(|v, _, w, cx| v.change_folder_association(false, w, cx)))));
             body = body.child(
                 button(

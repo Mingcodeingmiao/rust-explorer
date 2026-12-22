@@ -37,7 +37,7 @@
 
 从 [Releases](https://github.com/Mingcodeingmiao/rust-explorer/releases) 下载 Windows x64 ZIP，**完整解压**后运行 `rust-explorer.exe`，通常无需管理员权限。发行文件目前未签名，请比对同版本 `SHA256SUMS.txt`。
 
-Everything 集成需要已安装、可用的 Everything 客户端。不接管 Win+E。默认文件夹浏览器（0.7.3 起）需在常规选项中主动试用，仅关联普通文件夹和驱动器，包含原值备份、120 秒试用保护和恢复入口，详见[使用与恢复说明](docs/default-folder-browser.md)。安装或启动不会自动开启关联。配置与图像缓存位于 `%LOCALAPPDATA%\RustExplorer`。
+Everything 集成需要已安装、可用的 Everything 客户端。可在文件夹选项的「高级」页设为默认文件夹浏览器，适用于当前用户的普通文件夹和驱动器。启用时备份原关联，可以随时恢复，详见[使用与恢复说明](docs/default-folder-browser.md)。配置与图像缓存位于 `%LOCALAPPDATA%\RustExplorer`。
 
 ## 从源码构建
 

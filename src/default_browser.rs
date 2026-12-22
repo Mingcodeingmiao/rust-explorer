@@ -7,9 +7,6 @@ use std::{
     path::PathBuf,
 };
 use windows_registry::{CURRENT_USER, Type};
-#[path = "default_browser_guard.rs"]
-mod guard;
-pub use guard::{confirm_trial, guard_main, trial_pending};
 
 const VERB: &str = "RustExplorer.Open";
 const FALLBACK: &str = "RustExplorer.SystemExplorer";
@@ -40,6 +37,19 @@ struct Raw {
     bytes: Vec<u8>,
 }
 impl Raw {
+    fn text(&self) -> Option<String> {
+        if self.ty != 1 && self.ty != 2 {
+            return None;
+        }
+        let chars: Vec<u16> = self
+            .bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .take_while(|&value| value != 0)
+            .collect();
+        String::from_utf16(&chars).ok()
+    }
+
     fn string(s: &str) -> Self {
         Self {
             ty: 1,
@@ -362,11 +372,32 @@ fn install(reg: &impl Registry, backup: &Backup) -> Result<()> {
     Ok(())
 }
 pub fn recovery_directory() -> Result<PathBuf> {
-    Ok(
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA unavailable")?)
-            .join("RustExplorer")
-            .join("folder-association"),
-    )
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
+    };
+
+    let suffix = std::path::Path::new("RustExplorer").join("folder-association");
+    let legacy = std::env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join(&suffix));
+    #[cfg(debug_assertions)]
+    if registry_root()? != ROOT {
+        return legacy.context("LOCALAPPDATA unavailable for isolated association test");
+    }
+    let canonical = unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, None)?;
+        let value = std::ffi::OsString::from_wide(path.as_wide());
+        CoTaskMemFree(Some(path.0.cast()));
+        PathBuf::from(value).join(&suffix)
+    };
+    // Honor a journal created by older builds running with an overridden profile.
+    if !canonical.join("backup.json").exists()
+        && let Some(path) = legacy
+        && path.join("backup.json").is_file()
+    {
+        return Ok(path);
+    }
+    Ok(canonical)
 }
 fn lock() -> Result<(PathBuf, File)> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -469,29 +500,38 @@ pub fn status() -> Result<String> {
             return Ok("关联已变化或操作未完成，请先恢复原样".into());
         }
     }
-    if trial_pending() {
-        return Ok("临时试用中，未确认保留将自动恢复".into());
+    if dir.join("trial.json").is_file() {
+        return Ok("旧版关联操作待恢复，请先恢复原样".into());
+    }
+    let command_suffix = format!("\\{VERB}\\command");
+    for change in &backup.changes {
+        if change.path.ends_with(&command_suffix)
+            && change.name.is_empty()
+            && change
+                .installed
+                .text()
+                .as_deref()
+                .and_then(command_executable)
+                .is_some_and(|path| !std::path::Path::new(path).is_file())
+        {
+            return Ok("关联的 Rust Explorer 程序已移动或删除，请恢复原样后重新启用".into());
+        }
     }
     Ok("已启用普通文件夹和驱动器关联".into())
 }
-/// Returns whether confirmation is required. An already confirmed association
-/// can be enabled again without opening a second trial.
-pub fn enable() -> Result<bool> {
-    start_trial(120)
+
+fn command_executable(command: &str) -> Option<&str> {
+    command
+        .strip_prefix('"')?
+        .split_once('"')
+        .map(|(path, _)| path)
 }
-/// Begin a time-limited association trial guarded by an independent process.
-pub fn begin_trial(seconds: u64) -> Result<()> {
-    start_trial(seconds).map(|_| ())
-}
-fn start_trial(seconds: u64) -> Result<bool> {
-    ensure!(
-        (5..=180).contains(&seconds),
-        "Trial duration must be 5..180 seconds"
-    );
+/// Enable folder associations after both backups and the recovery copy are ready.
+pub fn enable() -> Result<()> {
     let (dir, _lock) = lock()?;
     ensure!(
         !dir.join("trial.json").exists(),
-        "已有待确认试用，请先确认保留或恢复原样"
+        "检测到旧版关联操作，请先恢复原样"
     );
     let reg = RegistryStore {
         root: registry_root()?,
@@ -528,10 +568,93 @@ fn start_trial(seconds: u64) -> Result<bool> {
         &reg,
         &dir,
         &std::env::current_exe()?.canonicalize()?,
-        || guard::start(&dir, seconds),
+        || prepare_recovery(&dir),
     );
     notify_shell();
-    result.map(|()| dir.join("trial.json").exists())
+    result
+}
+fn same_contents(source: &std::path::Path, target: &std::path::Path) -> Result<bool> {
+    use std::io::Read;
+    let mut input = File::open(source)?;
+    let mut existing = File::open(target)?;
+    if input.metadata()?.len() != existing.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut a = vec![0; 64 * 1024];
+    let mut b = vec![0; a.len()];
+    loop {
+        let count = input.read(&mut a)?;
+        if count == 0 {
+            return Ok(true);
+        }
+        existing.read_exact(&mut b[..count])?;
+        if a[..count] != b[..count] {
+            return Ok(false);
+        }
+    }
+}
+fn copy_if_changed(source: &std::path::Path, target: &std::path::Path) -> Result<()> {
+    if target.is_file() && same_contents(source, target)? {
+        return Ok(());
+    }
+    // Never truncate a working recovery binary on a failed or interrupted copy.
+    let staged = target.with_extension(format!("{}.pending", std::process::id()));
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)?;
+    let result = (|| -> Result<()> {
+        let mut input = File::open(source)?;
+        let len = input.metadata()?.len();
+        ensure!(
+            std::io::copy(&mut input, &mut output)? == len,
+            "Incomplete recovery copy"
+        );
+        output.sync_all()?;
+        drop(output);
+        fs::rename(&staged, target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    result
+}
+fn loaded_module(name: &str) -> Option<PathBuf> {
+    use windows::{Win32::System::LibraryLoader::*, core::PCWSTR};
+    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let module = GetModuleHandleW(PCWSTR(name.as_ptr())).ok()?;
+        let mut buf = vec![0u16; 32768];
+        let n = GetModuleFileNameW(Some(module), &mut buf);
+        (n > 0 && (n as usize) < buf.len())
+            .then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])))
+    }
+}
+fn prepare_recovery(dir: &std::path::Path) -> Result<()> {
+    let helper_dir = dir.join("recovery");
+    fs::create_dir_all(&helper_dir)?;
+    let source = std::env::current_exe()?;
+    let helper = helper_dir.join("rust-explorer.exe");
+    copy_if_changed(&source, &helper)?;
+    for name in [
+        "libgcc_s_seh-1.dll",
+        "libwinpthread-1.dll",
+        "Everything64.dll",
+    ] {
+        let beside = source
+            .parent()
+            .context("Executable has no parent")?
+            .join(name);
+        if let Some(path) = beside
+            .is_file()
+            .then_some(beside)
+            .or_else(|| loaded_module(name))
+        {
+            copy_if_changed(&path, &helper_dir.join(name))?;
+        }
+    }
+    Ok(())
 }
 fn reusable_verb(path: &str) -> Result<bool> {
     let Some(key) = optional(CURRENT_USER.open(path))? else {
@@ -574,7 +697,9 @@ fn enable_prepared(
                         .is_ok_and(|v| v.as_ref() == Some(&c.installed))
             })
         {
-            return Ok(());
+            // The journal is still valid, but the recovery copy may have
+            // disappeared or the installed application may have been upgraded.
+            return ready().context("Could not refresh the independent recovery executable");
         }
         bail!("Existing backup found; restore original associations first");
     }
@@ -622,7 +747,7 @@ fn enable_prepared(
     if let Err(e) = durable_create(dir.join("restore.reg"), &recovery) {
         return Err(e.context("Recovery file could not be saved; associations unchanged"));
     }
-    ready().context("独立恢复保护未就绪，未修改任何关联")?;
+    ready().context("独立恢复程序未就绪，未修改任何关联")?;
     if let Err(e) = install(reg, &backup) {
         let rollback = restore(reg, &backup);
         return match rollback {
@@ -677,7 +802,11 @@ fn disable_at(dir: &std::path::Path) -> Result<()> {
         fs::remove_file(dir.join("restore.reg"))?;
     }
     fs::remove_file(dir.join("backup.json"))?;
-    guard::clear(dir)?;
+    match fs::remove_file(dir.join("trial.json")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     Ok(())
 }
 
@@ -687,7 +816,14 @@ pub fn diagnostics() -> Result<serde_json::Value> {
         Win32::UI::Shell::*,
         core::{PCWSTR, PWSTR},
     };
+    let reg = RegistryStore {
+        root: registry_root()?,
+    };
+    let directory = recovery_directory()?;
+    let executable = std::env::current_exe()?;
+    let expected = plan(&executable)?;
     let mut commands = serde_json::Map::new();
+    let mut registration = serde_json::Map::new();
     for class in ["Directory", "Drive"] {
         let class_w: Vec<u16> = class.encode_utf16().chain(Some(0)).collect();
         let mut buf = vec![0u16; 32768];
@@ -708,10 +844,37 @@ pub fn diagnostics() -> Result<serde_json::Value> {
             format!("Unavailable: {hr:?}")
         };
         commands.insert(class.into(), value.into());
+        let shell = format!("{class}\\shell");
+        let owned_path = format!("{shell}\\{VERB}\\command");
+        let own = reg.read(&owned_path)?;
+        let configured = own.as_ref().and_then(Raw::text);
+        let target = configured.as_deref().and_then(command_executable);
+        registration.insert(class.into(), serde_json::json!({
+            "default_verb": reg.read(&shell)?.as_ref().and_then(Raw::text),
+            "registered_command": configured,
+            "configured_executable_exists": target.map(|path| std::path::Path::new(path).is_file()),
+            "matches_running_executable": expected.iter().any(|target| {
+                target.path == owned_path && own.as_ref() == Some(&target.installed)
+            }),
+            "open_delegate_execute": reg.read_named(&format!("{shell}\\open\\command"), "DelegateExecute")?.as_ref().and_then(Raw::text),
+        }));
     }
-    Ok(
-        serde_json::json!({"status": status()?, "recovery_directory": recovery_directory()?, "registry_scope": registry_root()?, "trial": trial_pending(), "shell_commands": commands}),
-    )
+    let (status, status_error) = match status() {
+        Ok(status) => (Some(status), None),
+        Err(error) => (None, Some(format!("{error:#}"))),
+    };
+    Ok(serde_json::json!({
+        "status": status,
+        "status_error": status_error,
+        "running_executable": executable,
+        "recovery_directory": directory,
+        "backup_exists": directory.join("backup.json").is_file(),
+        "emergency_restore_exists": directory.join("restore.reg").is_file(),
+        "registry_scope": reg.root,
+        "trial": directory.join("trial.json").is_file(),
+        "shell_commands": commands,
+        "registration": registration,
+    }))
 }
 
 #[cfg(test)]

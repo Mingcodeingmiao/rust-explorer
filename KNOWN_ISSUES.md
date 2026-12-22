@@ -1,5 +1,8 @@
 # Known limitations / 已知边界
 
+> [!WARNING]
+> **0.9.0 ??????????????** ???????????? Windows ????????????????????? Rust Explorer ????????????????????????????????????????? [????](docs/default-folder-browser.md)?
+
 - **0.8.2 MTP 修复**：2026-11-01 已用 Xiaomi 14 验证根目录粘贴、新建、重命名、设备内复制/移动及递归删除。设备内传输使用电脑临时空间，暂不支持覆盖/合并；外部程序占用设备仍可能导致忙错误。历史发行版的限制不代表0.8.2 状态，详见 [验证记录与测试边界](docs/mtp-fix-validation-2026-11-01.md)。
 
 - **0.8.0 拖放验证边界**：带本程序来源标记的 Rust Explorer 窗口间拖放由可取消 helper 异步复制/移动；外部来源保持 Shell 同步完成路径，避免提前报告移动成功。与系统资源管理器双向拖动仍需更多人工验证；涉及外部窗口时同步 Drop 可能等待传输完成。悬停展开、边缘自动滚动、右键跨窗口拖动尚未完善。协议集成测试需要交互式 Windows 桌面，托管 CI 只编译该测试，本地发布检查单独执行并限制为 60 秒。
@@ -18,7 +21,7 @@
 - DPI, IME, narrow windows, all filter combinations and third-party Shell extensions have not been exhaustively tested. Third-party software compatibility layers are intentionally outside the project's scope.
 - Everything is optional. Without a usable installed Everything client/SDK, search falls back to filtering names in the current directory; it does not silently scan the entire disk.
 - Release binaries are currently unsigned. Verify the release checksum and source before running.
-- Version 0.7.6 includes experimental folder/drive associations (introduced in 0.7.3), disabled by default. They do not replace Win+E, the desktop Shell or software that explicitly starts Explorer. Keep the recovery files and restore the association before moving/removing the executable. See [recovery instructions](docs/default-folder-browser.md).
+- Folder and drive associations apply to standard Shell opens. Win+E, the desktop Shell, and apps that explicitly start Explorer retain their usual behavior. Keep the recovery files and restore the association before moving or removing the executable. See [recovery instructions](docs/default-folder-browser.md).
 - Dual-pane browsing, a separate top favorites bar and folder backgrounds are not implemented in 0.7.7. Blank-area double-click-up and optional reuse of an existing folder tab are implemented. Quick Access can optionally open folders in new tabs. See the [roadmap](ROADMAP.md); other contributor PRs are not automatically included.
 - In the 2026-10-21 revision of 0.7.6 (PR #30), owner-backed UI context menus run on an independent STA thread inside the application process, avoiding a new helper and cold extension loading on every click. A hanging/crashing third-party menu extension can still affect that thread/process; menus close through normal menu interaction, not helper force-stop. File operations retain separate cancellable helpers. Stopping them does not roll back completed changes, and external/elevated Windows hosts may need manual closing. Format completion means the dialog launch request completed, not that the drive was formatted.
 

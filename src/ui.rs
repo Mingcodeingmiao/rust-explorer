@@ -123,6 +123,14 @@ struct Tab {
     view: ViewMode,
 }
 #[derive(Clone)]
+struct TabPress {
+    id: u64,
+    origin: Point<Pixels>,
+    started: Instant,
+    drag_ready: bool,
+}
+
+#[derive(Clone)]
 struct TabListing {
     last_used: Instant,
     path: PathBuf,
@@ -132,11 +140,43 @@ struct TabListing {
 }
 #[derive(Clone)]
 struct DragFiles {
-    paths: Vec<PathBuf>,
+    source: PathBuf,
+    paths: std::cell::OnceCell<Arc<[PathBuf]>>,
+}
+impl DragFiles {
+    fn new(source: &std::path::Path) -> Self {
+        Self {
+            source: source.to_owned(),
+            paths: Default::default(),
+        }
+    }
+    // GPUI builds drag listeners for every visible row. Resolve the selection
+    // once on drag start, after mouse-down, and keep that snapshot for drop.
+    fn start(&self, view: &mut Explorer, window: &mut Window, cx: &mut Context<Explorer>) {
+        let paths = self.paths.get_or_init(|| {
+            let Some(index) = view.entries.iter().position(|e| e.path == self.source) else {
+                return Arc::default();
+            };
+            if view.selected.contains(&index) {
+                view.paths().into()
+            } else {
+                Arc::from([self.source.clone()])
+            }
+        });
+        if !paths.is_empty() {
+            view.begin_native_drag(paths.clone(), window, cx);
+        }
+    }
+    fn shared_paths(&self) -> Arc<[PathBuf]> {
+        self.paths.get().cloned().unwrap_or_default()
+    }
+    fn snapshot(&self) -> Vec<PathBuf> {
+        self.shared_paths().to_vec()
+    }
 }
 #[derive(Clone)]
 struct FileDragState {
-    paths: Vec<PathBuf>,
+    paths: Arc<[PathBuf]>,
     previews: Vec<Entry>,
     /// Number of dragged items. A target window that is not the source has no
     /// paths/previews but can still render "N 个项目".
@@ -145,16 +185,50 @@ struct FileDragState {
     target: Option<PathBuf>,
     mode: shell::TransferMode,
 }
-/// Pointer travel that turns a right-click into a right-drag. The system drag
-/// rectangle (`SM_CXDRAG`) is about 4 px, which a normal hand jitter can exceed
-/// while still intending a click, so give the gesture noticeably more slack; the
-/// native menu host applies the same tolerance before it refuses to show a menu.
-const RIGHT_DRAG_SLOP: f64 = 12.0;
-struct RightFileDrag {
+/// Keep a short click from turning into a file drag or a column reorder.
+#[derive(Clone, Copy)]
+struct DragPress {
+    position: Point<Pixels>,
+    started: Instant,
+}
+struct ColumnResize {
     index: usize,
-    paths: Vec<PathBuf>,
-    start: Point<Pixels>,
+    press: DragPress,
+    width: f32,
     active: bool,
+}
+impl ColumnResize {
+    fn new(index: usize, position: Point<Pixels>, width: f32) -> Self {
+        Self {
+            index,
+            press: DragPress::new(position),
+            width,
+            active: false,
+        }
+    }
+    fn width_at(&mut self, x: Pixels, zoom: f32) -> Option<f32> {
+        let delta = f32::from(x - self.press.position.x);
+        self.active |=
+            self.press.started.elapsed() >= Duration::from_millis(150) && delta.abs() >= 6.;
+        self.active
+            .then(|| (self.width + delta / zoom).clamp(64., 1200.))
+    }
+}
+impl DragPress {
+    fn new(position: Point<Pixels>) -> Self {
+        Self {
+            position,
+            started: Instant::now(),
+        }
+    }
+    fn ready(self, distance: f64) -> bool {
+        self.started.elapsed() >= Duration::from_millis(150) && distance >= 12.
+    }
+}
+struct RightFileDrag {
+    source: PathBuf,
+    paths: Option<Arc<[PathBuf]>>,
+    press: DragPress,
 }
 impl Render for DragFiles {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -270,20 +344,21 @@ struct Explorer {
     nested_submenu: Option<(String, f32)>,
     popup: Option<(String, Point<Pixels>)>,
     submenu: Option<(String, f32)>,
-    columns_resize: Option<(usize, f32, f32)>,
-    volume_columns_resize: Option<(usize, f32, f32)>,
+    columns_resize: Option<ColumnResize>,
+    volume_columns_resize: Option<ColumnResize>,
     sidebar_resize: Option<(f32, f32)>,
     text_menu_target: Option<Entity<TextInput>>,
     preview_resize: Option<(f32, f32)>,
     scroll_drag: Option<(bool, f32, f32, f32)>,
     aux_scroll_drag: Option<(ScrollHandle, f32, f32, f32)>,
     aux_horizontal_drag: Option<(ScrollHandle, f32, f32, f32)>,
-    watch_pending: bool,
+    watch_pending: Option<(Instant, Instant)>,
     content_scroll: ScrollHandle,
     home_scroll: ScrollHandle,
     high_performance_row: std::cell::Cell<f32>,
     high_performance_visible: std::cell::Cell<usize>,
     rows: Vec<DisplayRow>,
+    visible_files: Vec<bool>,
     content_image_present: bool,
     thumbnails: rust_explorer::thumbnails::Loader,
     thumbnail_images: Entity<visual::ThumbnailImages>,
@@ -322,9 +397,8 @@ struct Explorer {
     group_members: std::collections::BTreeMap<String, Vec<usize>>,
     collapsed_groups: BTreeSet<String>,
     usage: HashMap<PathBuf, Usage>,
-    usage_cancel: Arc<AtomicBool>,
+    usage_jobs: disk_usage::Jobs,
     usage_running: bool,
-    usage_revision: u64,
     usage_enabled: bool,
     usage_expiry: Option<Instant>,
     usage_cache_revision: u64,
@@ -350,7 +424,7 @@ struct Explorer {
     /// The operations window, reused (and re-activated) by the status bar.
     operations_window: Option<WindowHandle<operations_window::OperationsWindow>>,
     tab_drag: Option<Arc<AtomicBool>>,
-    tab_press: Option<(usize, Point<Pixels>)>,
+    tab_press: Option<TabPress>,
     tab_listings: std::collections::HashMap<u64, TabListing>,
     restoring_tab: bool,
     tab_watchers: std::collections::HashMap<u64, notify::RecommendedWatcher>,
@@ -399,8 +473,9 @@ struct Explorer {
     /// Paths owned by the left-button OLE drag. Windows runs that drag in its
     /// own modal loop, so GPUI receives no DragFiles move events; this keeps the
     /// operation label alive while the pointer is over a folder.
-    native_file_drag: Option<Vec<PathBuf>>,
+    native_file_drag: Option<Arc<[PathBuf]>>,
     right_file_drag: Option<RightFileDrag>,
+    left_drag_press: Option<DragPress>,
     pending_right_drop: Option<(Vec<PathBuf>, PathBuf)>,
     file_drop_bounds: std::rc::Rc<std::cell::RefCell<Vec<(PathBuf, Bounds<Pixels>, bool)>>>,
     native_drop: Option<Result<rust_explorer::native_drag::DropTarget, String>>,
@@ -440,7 +515,7 @@ struct Explorer {
     list_scroll: ListState,
     // A refresh of the same tab/location keeps its viewport while the replacement
     // listing loads. Navigation and searches still start at the top.
-    reload_scope: Option<(u64, PathBuf, String)>,
+    reload_scope: Option<disk_usage::Scope>,
     zoom: f32,
     layout_width: f32,
     layout_mode: Option<(ViewMode, bool)>,
@@ -455,8 +530,7 @@ struct Explorer {
     cancel: Arc<AtomicBool>,
     generation: u64,
     watcher: Option<notify::RecommendedWatcher>,
-    watch_rx: mpsc::Receiver<PathBuf>,
-    watch_tx: mpsc::Sender<PathBuf>,
+    changed_directories: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
     places: Vec<(String, PathBuf)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -468,7 +542,6 @@ impl Drop for Explorer {
         if let Some(control) = &self.update_control {
             control.cancel();
         }
-        self.usage_cancel.store(true, Ordering::Relaxed);
         self.cancel.store(true, Ordering::Relaxed);
         self.preview_cancel.store(true, Ordering::Relaxed);
     }
@@ -927,7 +1000,6 @@ impl Explorer {
                 InputEvent::Suggestion(_) => {}
             },
         ));
-        let (watch_tx, watch_rx) = mpsc::channel();
         let (drag_tx, drag_rx) = mpsc::channel();
         if !settings.quick_access_system_migrated {
             // Earlier releases seeded these six paths. System Quick Access now
@@ -989,7 +1061,7 @@ impl Explorer {
             scroll_drag: None,
             aux_scroll_drag: None,
             aux_horizontal_drag: None,
-            watch_pending: false,
+            watch_pending: None,
             content_scroll: ScrollHandle::new(),
             home_scroll: ScrollHandle::new(),
             high_performance_row: std::cell::Cell::new(0.),
@@ -1013,6 +1085,7 @@ impl Explorer {
             crumb_children_loading: false,
             crumb_scroll: ScrollHandle::new(),
             rows: vec![],
+            visible_files: Vec::new(),
             content_image_present: false,
             filters: Default::default(),
             filter_types: Vec::new(),
@@ -1022,9 +1095,8 @@ impl Explorer {
             group,
             group_descending,
             usage: HashMap::new(),
-            usage_cancel: Arc::new(AtomicBool::new(false)),
+            usage_jobs: Default::default(),
             usage_running: false,
-            usage_revision: 0,
             usage_enabled: false,
             usage_expiry: None,
             usage_cache_revision: disk_usage::revision(),
@@ -1106,6 +1178,7 @@ impl Explorer {
             file_drag: None,
             native_file_drag: None,
             right_file_drag: None,
+            left_drag_press: None,
             pending_right_drop: None,
             file_drop_bounds: Default::default(),
             native_drop: None,
@@ -1156,8 +1229,7 @@ impl Explorer {
             cancel: Arc::new(AtomicBool::new(false)),
             generation: 0,
             watcher: None,
-            watch_rx,
-            watch_tx,
+            changed_directories: Default::default(),
             places: shell::places(),
             _subscriptions: subscriptions,
         };
@@ -1341,15 +1413,13 @@ impl Explorer {
                             this.icon_ready_dirty.set(true);
                             cx.notify();
                         }
-                        let active_path = this.dir();
-                        for changed in this.watch_rx.try_iter() {
-                            this.tab_listings
-                                .retain(|_, listing| listing.path != changed);
-                            this.tab_watchers
-                                .retain(|id, _| this.tab_listings.contains_key(id));
-                            this.watch_pending |= changed == active_path;
-                        }
-                        if this.watch_pending
+                        this.collect_directory_changes();
+                        // Wait for a burst to settle, but still refresh during
+                        // sustained writes so the active list does not starve.
+                        if this.watch_pending.is_some_and(|(first, last)| {
+                            last.elapsed() >= Duration::from_millis(120)
+                                || first.elapsed() >= Duration::from_millis(500)
+                        })
                             && this.dialog.is_none()
                             && this.options.is_none()
                             // A directory notification must not dismiss a menu,
@@ -1363,7 +1433,6 @@ impl Explorer {
                             && !this.busy
                             && this.tabs[this.active].query.is_empty()
                         {
-                            this.watch_pending = false;
                             this.reload(cx);
                         }
                         // Registry reads are cheap individually but not at
@@ -1638,15 +1707,19 @@ impl Explorer {
     }
     fn restore_listing_state(&mut self) {
         if let Some(restore) = self.pending_restore.take() {
-            for path in &restore.selection {
-                if let Some(index) = self.entries.iter().position(|entry| &entry.path == path) {
+            let mut paths: std::collections::HashSet<_> = restore.selection.iter().collect();
+            let mut focus = None;
+            for (index, entry) in self.entries.iter().enumerate() {
+                if paths.remove(&entry.path) {
                     self.selected.insert(index);
                 }
+                if focus.is_none() && restore.focus.as_ref() == Some(&entry.path) {
+                    focus = Some(index);
+                }
+                if paths.is_empty() && (restore.focus.is_none() || focus.is_some()) {
+                    break;
+                }
             }
-            let focus = restore
-                .focus
-                .as_ref()
-                .and_then(|path| self.entries.iter().position(|entry| &entry.path == path));
             if let Some(index) = focus {
                 self.selected.insert(index);
                 self.anchor = index;
@@ -1667,7 +1740,26 @@ impl Explorer {
             }
         }
     }
+    fn collect_directory_changes(&mut self) {
+        // A rename or copy can emit several notifications for the same directory.
+        // Release the lock before invalidating caches or dropping their watchers.
+        let changed = std::mem::take(&mut *self.changed_directories.lock().unwrap());
+        if changed.is_empty() {
+            return;
+        }
+        self.tab_listings
+            .retain(|_, listing| !changed.contains(&listing.path));
+        self.tab_watchers
+            .retain(|id, _| self.tab_listings.contains_key(id));
+        if changed.contains(&self.dir()) {
+            let now = Instant::now();
+            let first = self.watch_pending.map_or(now, |(first, _)| first);
+            self.watch_pending = Some((first, now));
+        }
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.collect_directory_changes();
         rust_explorer::file_tip::hide_current();
         let tab_id = self.tabs[self.active].id;
         let options = (
@@ -1684,19 +1776,16 @@ impl Explorer {
                 listing.path == self.dir()
                     && self.tabs[self.active].query.is_empty()
                     && listing.options == options
-                    && !self.watch_pending
+                    && self.watch_pending.is_none()
             });
-        self.watch_pending = false;
+        self.watch_pending = None;
         if restored.is_none() {
             self.tab_listings.remove(&tab_id);
             self.tab_watchers.remove(&tab_id);
         }
         let path = self.dir();
-        let scope = (
-            self.tabs[self.active].id,
-            path.clone(),
-            self.tabs[self.active].query.clone(),
-        );
+        let scope = self.usage_scope();
+        self.usage_running = self.usage_jobs.contains(&scope);
         let preserve_viewport = self.reload_scope.as_ref() == Some(&scope);
         self.reload_scope = Some(scope);
         if self.tabs[self.active]
@@ -1710,13 +1799,12 @@ impl Explorer {
         }
         self.ctrl_open_selection = None;
         if !preserve_viewport {
-            self.usage_cancel.store(true, Ordering::Relaxed);
-            self.usage_cancel = Arc::new(AtomicBool::new(false));
-            self.usage_revision = self.usage_revision.wrapping_add(1);
+            self.right_file_drag = None;
+            self.file_drag = None;
+            self.pending_right_drop = None;
             self.usage.clear();
             self.usage_expiry = None;
-            self.usage_running = false;
-            self.usage_enabled = false;
+            self.usage_enabled = self.usage_running;
         }
         self.inline_rename = None;
         if !preserve_viewport {
@@ -1823,7 +1911,7 @@ impl Explorer {
         let folders_first = self.settings.folders_first;
         let sort = self.sort;
         let descending = self.descending;
-        let tx = self.watch_tx.clone();
+        let changed_directories = self.changed_directories.clone();
         let task = cx.background_executor().spawn(async move {
             let result = (|| -> anyhow::Result<_> {
                 if shell_folder {
@@ -1841,10 +1929,7 @@ impl Explorer {
                     if !protected {
                         entries.retain(|entry| !entry.system);
                     }
-                    fs::sort(&mut entries, sort, descending);
-                    if !folders_first {
-                        entries.sort_by(|a, b| compare_entries(a, b, sort, descending));
-                    }
+                    fs::sort_listing(&mut entries, sort, descending, folders_first);
                     let status = rust_explorer::trf!("{} 个项目 · {}", entries.len(), listing.name);
                     return Ok((entries, status, None, Some((listing.name, listing.parents))));
                 }
@@ -1853,10 +1938,7 @@ impl Explorer {
                         .iter()
                         .map(rust_explorer::network::Share::entry)
                         .collect();
-                    fs::sort(&mut entries, sort, descending);
-                    if !folders_first {
-                        entries.sort_by(|a, b| compare_entries(a, b, sort, descending));
-                    }
+                    fs::sort_listing(&mut entries, sort, descending, folders_first);
                     let status = rust_explorer::trf!(
                         "{} 个项目 · {}",
                         entries.len(),
@@ -1905,17 +1987,18 @@ impl Explorer {
                 if !protected {
                     entries.retain(|e| !e.system || reveal.contains(&e.path));
                 }
-                fs::sort(&mut entries, sort, descending);
-                if !folders_first {
-                    entries.sort_by(|a, b| compare_entries(a, b, sort, descending));
-                }
+                fs::sort_listing(&mut entries, sort, descending, folders_first);
                 let watched_path = path.clone();
                 let watcher = notify::recommended_watcher(
                     move |event: Result<notify::Event, notify::Error>| {
-                        if let Ok(event) = event {
-                            if !matches!(event.kind, notify::EventKind::Access(_)) {
-                                let _ = tx.send(watched_path.clone());
-                            }
+                        if event
+                            .is_ok_and(|event| matches!(event.kind, notify::EventKind::Access(_)))
+                        {
+                            return;
+                        }
+                        let mut changed = changed_directories.lock().unwrap();
+                        if !changed.contains(&watched_path) {
+                            changed.insert(watched_path.clone());
                         }
                     },
                 )
@@ -2090,10 +2173,10 @@ impl Explorer {
         if self.selected.is_empty() {
             return Vec::new();
         }
-        let visible = self.visible_file_indices();
+        let home = self.is_home();
         self.selected
             .iter()
-            .filter(|index| visible.contains(index))
+            .filter(|&&index| home || self.visible_files.get(index).copied().unwrap_or(false))
             .filter_map(|i| self.entries.get(*i).map(|v| v.path.clone()))
             .collect()
     }
@@ -2607,6 +2690,44 @@ impl Explorer {
         if system_menu {
             self.system_menu_dismissal = menu_dismissal.clone();
         }
+        if let Some(menu) = menu_dismissal.clone() {
+            let fallback = match &request {
+                shell::Request::ThemedMenu { paths, folder, .. }
+                    if self.context_origin == RenameSite::List
+                        && *folder == self.dir()
+                        && !rust_explorer::shell_folder::is_recycle_bin_path(folder) =>
+                {
+                    Some((folder.clone(), paths.clone()))
+                }
+                _ => None,
+            };
+            cx.spawn(async move |view, cx| {
+                // A cold but healthy Shell enumeration can take longer than
+                // two seconds on a machine with several registered extensions.
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let _ = view.update(cx, |v, cx| {
+                    if v.system_menu_dismissal
+                        .as_ref()
+                        .is_some_and(|current| current.is_same(&menu))
+                        && menu.abandon_preparation()
+                    {
+                        v.system_menu_dismissal = None;
+                        v.busy = false;
+                        v.error =
+                            Some(rust_explorer::i18n::text("系统菜单加载超时，请稍后重试").into());
+                        if let Some((folder, paths)) = fallback
+                            && v.popup.is_none()
+                            && v.dir() == folder
+                            && v.paths() == paths
+                        {
+                            v.show_app_context_menu();
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         if !passive && !concurrent {
             self.busy = true;
         }
@@ -2662,6 +2783,7 @@ impl Explorer {
             shell::Request::QuickAccessPin { pinned, .. } => Some(*pinned),
             _ => None,
         };
+        let menu_completion = menu_dismissal.clone();
         let task = cx.background_executor().spawn(async move {
             let result = shell::execute_controlled(request, control, menu_dismissal);
             let mut history = result
@@ -2703,6 +2825,12 @@ impl Explorer {
         cx.spawn(async move |view, cx| {
             let (result, history) = task.await;
             view.update(cx, |this, cx| {
+                if menu_completion
+                    .as_ref()
+                    .is_some_and(shell::MenuDismissal::abandoned)
+                {
+                    return;
+                }
                 if mutation_receipt {
                     this.pending_mutations = this.pending_mutations.saturating_sub(1);
                 } else if kind == OperationKind::History {
@@ -2912,7 +3040,7 @@ impl Explorer {
     }
     fn menu(&mut self, cx: &mut Context<Self>) {
         self.menu_action_hover = None;
-        if self.system_menu_dismissal.is_some() || shell::menu_active() {
+        if self.system_menu_dismissal.is_some() {
             return;
         }
         self.context_origin = RenameSite::List;
@@ -2947,10 +3075,14 @@ impl Explorer {
         // Respect the user's choice in ordinary folders as well as This PC.
         // The app menu keeps an explicit full-Shell-menu entry; when requested,
         // that path still queries registered extensions without vendor adapters.
-        if self.settings.full_system_menu {
+        if self.settings.full_system_menu && !shell::menu_active() {
             self.system_menu(cx);
             return;
         }
+        self.show_app_context_menu();
+        cx.notify();
+    }
+    fn show_app_context_menu(&mut self) {
         self.popup = Some((
             if self.selected.is_empty() {
                 if self.dir() == PathBuf::from("::QuickAccess") {
@@ -2967,9 +3099,15 @@ impl Explorer {
             point(px(240.), px(200.)),
         ));
         self.submenu = None;
-        cx.notify();
     }
     fn system_menu(&mut self, cx: &mut Context<Self>) {
+        if shell::menu_active() {
+            if self.system_menu_dismissal.is_none() {
+                self.error = Some(rust_explorer::i18n::text("系统菜单加载超时，请稍后重试").into());
+                cx.notify();
+            }
+            return;
+        }
         self.menu_action_hover = None;
         rust_explorer::shell::menu_trace(format!(
             "app: system_menu() rb_down={}",
@@ -3712,6 +3850,7 @@ impl Explorer {
         let closed_active = index == self.active;
         self.tab_watchers.remove(&self.tabs[index].id);
         self.tab_listings.remove(&self.tabs[index].id);
+        self.usage_jobs.cancel(self.tabs[index].id);
         self.tabs.remove(index);
         if index < self.active {
             self.active -= 1;
@@ -4978,7 +5117,13 @@ impl Render for Explorer {
             }))
             .on_action(cx.listener(|v, _: &Escape, w, cx| {
                 if let Some(menu) = &v.system_menu_dismissal {
-                    menu.dismiss();
+                    if menu.abandon_preparation() {
+                        v.system_menu_dismissal = None;
+                        v.busy = false;
+                        cx.notify();
+                    } else {
+                        menu.dismiss();
+                    }
                     return;
                 }
                 v.marquee = None;
@@ -5014,11 +5159,33 @@ impl Render for Explorer {
             }));
 
         root = root
+            .child(
+                canvas(|_, _, _| (), {
+                    let view = cx.entity().downgrade();
+                    move |_, _, window, _| {
+                        let view = view.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture
+                                && event.pressed_button == Some(MouseButton::Left)
+                                && !cx.has_active_drag()
+                                && let Some(view) = view.upgrade()
+                                && let Some(press) = view.read(cx).left_drag_press
+                                && !press.ready((event.position - press.position).magnitude())
+                            {
+                                cx.stop_propagation();
+                            }
+                        });
+                    }
+                })
+                .absolute()
+                .size_0(),
+            )
             .capture_any_mouse_down(cx.listener(|v, e: &MouseDownEvent, _, _| {
                 v.marquee = None;
                 v.pending_selection_click = None;
                 v.native_file_drag = None;
                 v.right_file_drag = None;
+                v.left_drag_press = None;
                 v.file_drag = None;
                 if e.button == MouseButton::Left {
                     v.columns_resize = None;
@@ -5035,7 +5202,7 @@ impl Render for Explorer {
             .on_drag_move(cx.listener(|v, event: &DragMoveEvent<DragFiles>, _, cx| {
                 if let Some(drag) = event.dragged_item().downcast_ref::<DragFiles>() {
                     v.update_file_drag(
-                        drag.paths.clone(),
+                        drag.shared_paths(),
                         event.event.position,
                         event.event.modifiers,
                         cx,
@@ -5054,22 +5221,34 @@ impl Render for Explorer {
                         v.update_marquee(event.position, cx);
                     }
                     if event.pressed_button == Some(MouseButton::Right) {
-                        let right = v
-                            .right_file_drag
-                            .as_ref()
-                            .map(|r| (r.index, r.paths.clone(), r.start, r.active));
-                        if let Some((index, paths, start, active)) = right {
-                            if active || (event.position - start).magnitude() > RIGHT_DRAG_SLOP {
-                                if !active {
+                        if let Some(mut drag) = v.right_file_drag.take() {
+                            if drag.paths.is_none()
+                                && drag
+                                    .press
+                                    .ready((event.position - drag.press.position).magnitude())
+                            {
+                                // The listing can reorder while the mouse is held.
+                                if let Some(index) =
+                                    v.entries.iter().position(|entry| entry.path == drag.source)
+                                {
                                     if !v.selected.contains(&index) {
                                         v.select(index, false, false, w, cx);
                                     }
-                                    if let Some(right) = &mut v.right_file_drag {
-                                        right.active = true;
+                                    let paths = v.paths();
+                                    if paths.contains(&drag.source) {
+                                        drag.paths = Some(paths.into());
                                     }
                                 }
-                                v.update_file_drag(paths, event.position, event.modifiers, cx);
                             }
+                            if let Some(paths) = &drag.paths {
+                                v.update_file_drag(
+                                    paths.clone(),
+                                    event.position,
+                                    event.modifiers,
+                                    cx,
+                                );
+                            }
+                            v.right_file_drag = Some(drag);
                         }
                     }
                     if let Some((start, width)) = v.preview_resize {
@@ -5119,23 +5298,22 @@ impl Render for Explorer {
                             cx.notify();
                         }
                     }
-                    if let Some((index, start, width)) = v.volume_columns_resize {
-                        if event.dragging() {
-                            if let Some((_, column_width)) =
-                                v.settings.volume_columns.get_mut(index)
-                            {
-                                *column_width = (width
-                                    + (f32::from(event.position.x) - start) / v.zoom)
-                                    .clamp(64., 1200.);
-                            }
-                            cx.notify();
-                        }
+                    if event.pressed_button == Some(MouseButton::Left)
+                        && let Some(resize) = &mut v.volume_columns_resize
+                        && let Some(width) = resize.width_at(event.position.x, v.zoom)
+                        && let Some((_, column_width)) =
+                            v.settings.volume_columns.get_mut(resize.index)
+                    {
+                        *column_width = width;
+                        cx.notify();
                     }
-                    if let Some((index, start, width)) = v.columns_resize {
-                        if event.dragging() {
-                            v.active_columns_mut()[index].1 = (width
-                                + (f32::from(event.position.x) - start) / v.zoom)
-                                .clamp(64., 1200.);
+                    if event.pressed_button == Some(MouseButton::Left)
+                        && let Some(resize) = &mut v.columns_resize
+                        && let Some(width) = resize.width_at(event.position.x, v.zoom)
+                    {
+                        let index = resize.index;
+                        if let Some((_, column_width)) = v.active_columns_mut().get_mut(index) {
+                            *column_width = width;
                             v.invalidate_list();
                             cx.notify();
                         }
@@ -5151,6 +5329,7 @@ impl Render for Explorer {
             })
             .capture_any_mouse_up(cx.listener(|v, e: &MouseUpEvent, w, cx| {
                 if e.button == MouseButton::Left {
+                    v.left_drag_press = None;
                     v.native_file_drag = None;
                     v.file_drag = None;
                     if let Some(drag) = v.marquee.take() {
@@ -5167,12 +5346,12 @@ impl Render for Explorer {
                 }
                 if e.button == MouseButton::Right {
                     if let Some(right) = v.right_file_drag.take() {
-                        if right.active {
-                            v.update_file_drag(right.paths.clone(), e.position, e.modifiers, cx);
+                        if let Some(paths) = right.paths {
+                            v.update_file_drag(paths.clone(), e.position, e.modifiers, cx);
                             if let Some(target) =
                                 v.file_drag.as_ref().and_then(|d| d.target.clone())
                             {
-                                v.pending_right_drop = Some((right.paths, target));
+                                v.pending_right_drop = Some((paths.to_vec(), target));
                                 v.popup = Some(("drop-menu".into(), e.position));
                                 v.submenu = None;
                             }
@@ -5199,10 +5378,11 @@ impl Render for Explorer {
                     v.file_drag = None;
                     cx.notify();
                 });
-                if v.volume_columns_resize.take().is_some() {
-                    v.save_settings(cx);
-                }
-                if v.columns_resize.take().is_some() {
+                if v.volume_columns_resize
+                    .take()
+                    .is_some_and(|resize| resize.active)
+                    | v.columns_resize.take().is_some_and(|resize| resize.active)
+                {
                     v.save_settings(cx);
                 }
                 if v.preview_resize.take().is_some() {
@@ -5221,8 +5401,11 @@ impl Render for Explorer {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|v, _, _, cx| {
-                    let changed = v.volume_columns_resize.take().is_some()
-                        | v.columns_resize.take().is_some()
+                    let changed = v
+                        .volume_columns_resize
+                        .take()
+                        .is_some_and(|resize| resize.active)
+                        | v.columns_resize.take().is_some_and(|resize| resize.active)
                         | v.sidebar_resize.take().is_some()
                         | v.preview_resize.take().is_some();
                     v.aux_scroll_drag = None;
@@ -5827,7 +6010,7 @@ impl Render for Explorer {
                         v.confirm_drop(drag.paths().to_vec(), v.dir(), w.modifiers(), cx);
                     }))
                     .on_drop(cx.listener(|v, drag: &DragFiles, w, cx| {
-                        v.confirm_drop(drag.paths.clone(), v.dir(), w.modifiers(), cx);
+                        v.confirm_drop(drag.snapshot(), v.dir(), w.modifiers(), cx);
                     }))
                     .flex_1()
                     .min_h_0()
@@ -6622,7 +6805,7 @@ impl Render for Explorer {
                 // source is another application/process). Render the same
                 // operation label without a local preview stack.
                 Some(FileDragState {
-                    paths: Vec::new(),
+                    paths: Arc::default(),
                     previews: Vec::new(),
                     count: feedback.count as usize,
                     position,
@@ -6644,7 +6827,8 @@ impl Render for Explorer {
 pub fn run(launch: Option<rust_explorer::launch_request::LaunchRequest>) {
     rust_explorer::fluent_icons::initialize();
     // App-menu users should not pay for loading third-party Shell extensions at
-    // startup. Explicit full menus retain the same owner-backed STA path.
+    // startup. Full-menu users keep a warm owner-backed STA so the first
+    // right-click is not a cold extension load (see AGENTS.md menu constraint).
     if Settings::load().full_system_menu {
         rust_explorer::shell::prewarm_in_process_menu();
     }

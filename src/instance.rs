@@ -52,37 +52,47 @@ pub fn handoff(request: Option<&LaunchRequest>) -> (Option<InstanceGuard>, bool)
         return (guard, false);
     }
     let start = Instant::now();
+    let property = wide(&identity());
     loop {
-        let property = wide(&identity());
         let mut search = Search {
             property: property.as_ptr(),
-            hwnd: HWND::default(),
+            windows: Vec::new(),
         };
         unsafe {
             let _ = EnumWindows(Some(find_window), LPARAM(&mut search as *mut _ as isize));
         }
-        if !search.hwnd.is_invalid() {
+        if !search.windows.is_empty() {
             let packet = COPYDATASTRUCT {
                 dwData: TAG,
                 cbData: bytes.len() as u32,
                 lpData: bytes.as_ptr() as *mut _,
             };
-            let mut reply = 0;
-            let accepted = unsafe {
+            let deadline = Instant::now() + Duration::from_millis(750);
+            for hwnd in search.windows {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let mut reply = 0;
                 let mut pid = 0;
-                GetWindowThreadProcessId(search.hwnd, Some(&mut pid));
-                let _ = AllowSetForegroundWindow(pid);
-                SendMessageTimeoutW(
-                    search.hwnd,
-                    WM_COPYDATA,
-                    WPARAM(0),
-                    LPARAM(&packet as *const _ as isize),
-                    SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
-                    750,
-                    Some(&mut reply),
-                )
-            };
-            return (guard, accepted.0 != 0 && reply == 1);
+                let accepted = unsafe {
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    let _ = AllowSetForegroundWindow(pid);
+                    SendMessageTimeoutW(
+                        hwnd,
+                        WM_COPYDATA,
+                        WPARAM(0),
+                        LPARAM(&packet as *const _ as isize),
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                        remaining.as_millis().clamp(1, 250) as u32,
+                        Some(&mut reply),
+                    )
+                };
+                if accepted.0 != 0 && reply == 1 {
+                    return (guard, true);
+                }
+            }
+            return (guard, false);
         }
         // A concurrently starting UI has not published its window yet.
         if !existed || start.elapsed() >= Duration::from_millis(1500) {
@@ -93,14 +103,14 @@ pub fn handoff(request: Option<&LaunchRequest>) -> (Option<InstanceGuard>, bool)
 }
 struct Search {
     property: *const u16,
-    hwnd: HWND,
+    windows: Vec<HWND>,
 }
 unsafe extern "system" fn find_window(hwnd: HWND, param: LPARAM) -> BOOL {
     unsafe {
         let search = &mut *(param.0 as *mut Search);
-        if !GetPropW(hwnd, PCWSTR(search.property)).is_invalid() {
-            search.hwnd = hwnd;
-            return BOOL(0);
+        if !GetPropW(hwnd, PCWSTR(search.property)).is_invalid() && !IsHungAppWindow(hwnd).as_bool()
+        {
+            search.windows.push(hwnd);
         }
         BOOL(1)
     }
