@@ -162,6 +162,10 @@ pub enum Sort {
 }
 
 pub fn sort(entries: &mut [Entry], column: Sort, descending: bool) {
+    sort_listing(entries, column, descending, true);
+}
+
+pub fn sort_listing(entries: &mut [Entry], column: Sort, descending: bool, folders_first: bool) {
     // Natural order compares lowercase names, and comparing them byte by byte
     // dominated huge-folder listings (WinSxS: 16k entries). Build one sort key per
     // entry (digit runs become marker + length + digits, so a plain byte
@@ -176,8 +180,10 @@ pub fn sort(entries: &mut [Entry], column: Sort, descending: bool) {
         let (a, b) = (&entries[left], &entries[right]);
         let directory_order = if column == Sort::Modified {
             a.directory.cmp(&b.directory)
-        } else {
+        } else if folders_first {
             b.directory.cmp(&a.directory)
+        } else {
+            Ordering::Equal
         };
         directory_order.then_with(|| {
             let (key_a, key_b) = (&keys[left], &keys[right]);
@@ -200,7 +206,10 @@ pub fn sort(entries: &mut [Entry], column: Sort, descending: bool) {
                 Sort::Size => a.size.cmp(&b.size),
             };
             let value = value.then_with(|| key_a.cmp(key_b));
-            if descending { value.reverse() } else { value }
+            let value = if descending { value.reverse() } else { value };
+            // Mixed listings previously used a stable second sort, retaining
+            // folders ahead of files when both sort keys were equal.
+            value.then_with(|| b.directory.cmp(&a.directory))
         })
     });
     // `order[i]` is the source index that belongs at position `i`. Turn it into a
@@ -660,6 +669,24 @@ mod tests {
             "报告.txt"
         );
     }
+    #[test]
+    fn mixed_listing_preserves_natural_order_and_modified_file_priority() {
+        let mut entries = [
+            recycled("item10", "recycle:10", "D:\\test", 2),
+            recycled("item2", "recycle:2", "D:\\test", 2),
+            recycled("item2", "recycle:3", "D:\\test", 2),
+        ];
+        entries[2].directory = true;
+        sort_listing(&mut entries, Sort::Name, false, false);
+        assert_eq!(
+            entries.each_ref().map(|entry| entry.name.as_str()),
+            ["item2", "item2", "item10"]
+        );
+        assert!(entries[0].directory);
+        sort_listing(&mut entries, Sort::Modified, true, false);
+        assert!(entries[2].directory);
+    }
+
     #[test]
     fn recycle_columns_sort_by_original_location_and_deletion_date() {
         let mut entries = vec![

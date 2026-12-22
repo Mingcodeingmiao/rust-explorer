@@ -1,4 +1,4 @@
-//! On-demand, cancellable, single-worker traversal. Never follows reparse points.
+//! On-demand, cancellable, bounded traversal. Never follows reparse points.
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
@@ -11,6 +11,79 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
+#[derive(Clone, PartialEq, Eq)]
+pub struct Scope {
+    pub tab: u64,
+    pub folder: PathBuf,
+    pub query: String,
+    pub global: bool,
+}
+
+// One pending or running request per tab. A cancelled walk still occupies
+// its worker slot until it returns from any outstanding filesystem call.
+#[derive(Default)]
+pub struct Jobs {
+    live: HashMap<u64, (Scope, Arc<AtomicBool>)>,
+    waiting: std::collections::VecDeque<(Scope, Vec<PathBuf>)>,
+    workers: Vec<(PathBuf, Arc<AtomicBool>)>,
+}
+impl Jobs {
+    pub fn contains(&self, scope: &Scope) -> bool {
+        self.live
+            .get(&scope.tab)
+            .is_some_and(|(key, _)| key == scope)
+    }
+    pub fn cancel(&mut self, tab: u64) {
+        if let Some((_, flag)) = self.live.remove(&tab) {
+            flag.store(true, Ordering::Release);
+            self.waiting.retain(|(scope, _)| scope.tab != tab);
+        }
+    }
+    pub fn enqueue(&mut self, scope: Scope, paths: Vec<PathBuf>) {
+        self.cancel(scope.tab);
+        self.live
+            .insert(scope.tab, (scope.clone(), Arc::new(AtomicBool::new(false))));
+        self.waiting.push_back((scope, paths));
+    }
+    pub fn take_ready(&mut self) -> Option<(Scope, Vec<PathBuf>, Arc<AtomicBool>)> {
+        if self.workers.len() >= 2 {
+            return None;
+        }
+        // A second manual refresh invalidates in-flight totals. Let a different
+        // directory bypass it, but serialize refreshes of the same directory.
+        let ready = self.waiting.iter().position(|(scope, _)| {
+            !self
+                .workers
+                .iter()
+                .any(|(folder, _)| folder == &scope.folder)
+        })?;
+        let (scope, paths) = self.waiting.remove(ready)?;
+        let flag = self.live.get(&scope.tab)?.1.clone();
+        self.workers.push((scope.folder.clone(), flag.clone()));
+        Some((scope, paths, flag))
+    }
+    pub fn finish(&mut self, tab: u64, flag: &Arc<AtomicBool>) -> bool {
+        self.workers
+            .retain(|(_, running)| !Arc::ptr_eq(running, flag));
+        if self
+            .live
+            .get(&tab)
+            .is_some_and(|(_, current)| Arc::ptr_eq(current, flag))
+        {
+            self.live.remove(&tab);
+            return true;
+        }
+        false
+    }
+}
+impl Drop for Jobs {
+    fn drop(&mut self) {
+        for (_, flag) in self.live.values() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 static REVISION: AtomicU64 = AtomicU64::new(0);
 
 pub fn revision() -> u64 {
@@ -195,6 +268,73 @@ pub fn calculate(path: &Path, cancel: &Arc<AtomicBool>) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlapping_refreshes_wait_without_blocking_other_folders() {
+        let mut jobs = Jobs::default();
+        let scope = Scope {
+            tab: 1,
+            folder: "C:/demo".into(),
+            query: String::new(),
+            global: false,
+        };
+        jobs.enqueue(scope.clone(), vec![]);
+        jobs.enqueue(
+            Scope {
+                tab: 2,
+                ..scope.clone()
+            },
+            vec![],
+        );
+        jobs.enqueue(
+            Scope {
+                tab: 3,
+                folder: "D:/other".into(),
+                ..scope
+            },
+            vec![],
+        );
+        let (_, _, first) = jobs.take_ready().unwrap();
+        jobs.cancel(1);
+        assert_eq!(jobs.take_ready().unwrap().0.tab, 3);
+        assert!(jobs.take_ready().is_none());
+        assert!(!jobs.finish(1, &first));
+        assert_eq!(jobs.take_ready().unwrap().0.tab, 2);
+    }
+    #[test]
+    fn scans_bound_workers_and_isolate_tabs_searches_and_restarts() {
+        let mut jobs = Jobs::default();
+        let scope = |tab| Scope {
+            tab,
+            folder: PathBuf::from(format!("C:/test/{tab}")),
+            query: "abc".into(),
+            global: false,
+        };
+        for id in 1..=4 {
+            jobs.enqueue(scope(id), vec![]);
+        }
+        assert!(!jobs.contains(&Scope {
+            global: true,
+            ..scope(1)
+        }));
+        assert!(!jobs.contains(&Scope {
+            query: String::new(),
+            ..scope(1)
+        }));
+        let (_, _, first) = jobs.take_ready().unwrap();
+        let (_, _, second) = jobs.take_ready().unwrap();
+        jobs.cancel(3);
+        jobs.enqueue(scope(1), vec![]);
+        assert!(first.load(Ordering::Acquire));
+        assert!(jobs.take_ready().is_none());
+        assert!(!jobs.finish(1, &first));
+        assert!(jobs.contains(&scope(1)));
+        assert_eq!(jobs.take_ready().unwrap().0.tab, 4);
+        assert!(jobs.finish(2, &second));
+        let (key, _, last) = jobs.take_ready().unwrap();
+        assert_eq!(key.tab, 1);
+        drop(jobs);
+        assert!(last.load(Ordering::Acquire));
+    }
     #[test]
     fn cache_expires_at_one_hour_and_rejects_partial_or_invalidated_work() {
         let mut cache = Cache::default();

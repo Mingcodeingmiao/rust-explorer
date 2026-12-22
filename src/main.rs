@@ -2,8 +2,16 @@
 use anyhow::Context;
 
 fn main() {
-    rust_explorer::i18n::set_language(&rust_explorer::settings::Settings::load().language);
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|arg| {
+        arg.starts_with("--")
+            && !matches!(
+                arg.as_str(),
+                "--open-folder" | "--browse-folder" | "--select"
+            )
+    }) {
+        rust_explorer::i18n::set_language(&rust_explorer::settings::Settings::load().language);
+    }
     if args.get(1).is_none_or(|arg| !arg.starts_with("--")) {
         // Old-version cleanup can touch many files; never delay the first frame.
         let _ = std::thread::spawn(rust_explorer::native_assets::cleanup_legacy_disk_cache);
@@ -18,13 +26,7 @@ fn main() {
             .get(2)
             .context("缺少文件夹路径")
             .and_then(|path| rust_explorer::shell_bridge::open(std::path::Path::new(path))),
-        Some("--folder-association-guard") => rust_explorer::default_browser::guard_main(
-            args.get(2).map(String::as_str).unwrap_or(""),
-        ),
-        Some("--test-folder-browser") => rust_explorer::default_browser::begin_trial(
-            args.get(2).and_then(|s| s.parse().ok()).unwrap_or(120),
-        ),
-        Some("--confirm-folder-browser") => rust_explorer::default_browser::confirm_trial(),
+        Some("--enable-folder-browser") => rust_explorer::default_browser::enable(),
         Some("--folder-association-status") => rust_explorer::default_browser::diagnostics()
             .and_then(|v| {
                 println!("{}", serde_json::to_string_pretty(&v)?);

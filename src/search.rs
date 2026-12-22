@@ -199,6 +199,10 @@ pub fn supports_everything(folder: &Path) -> bool {
     String::from_utf16_lossy(&fs[..end]).eq_ignore_ascii_case("NTFS")
 }
 fn recursive_names(query: &str, folder: &Path, cancel: &Arc<AtomicBool>) -> Result<SearchResult> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
     let mut queue = std::collections::VecDeque::from([folder.to_owned()]);
     let mut entries = Vec::new();
     let needle = query.to_lowercase();
@@ -213,18 +217,22 @@ fn recursive_names(query: &str, folder: &Path, cancel: &Arc<AtomicBool>) -> Resu
             if cancel.load(Ordering::Relaxed) {
                 bail!("搜索已取消");
             }
-            let Ok(entry) = Entry::from_path(child.path()) else {
-                continue;
-            };
-            if entry.directory && !entry.link {
-                use std::os::windows::fs::MetadataExt;
-                if std::fs::symlink_metadata(&entry.path)
-                    .is_ok_and(|m| m.file_attributes() & 0x400 == 0)
-                {
-                    queue.push_back(entry.path.clone());
-                }
+            let traverse = child.file_type().is_ok_and(|kind| kind.is_dir())
+                && child.metadata().is_ok_and(|metadata| {
+                    let attributes = metadata.file_attributes();
+                    attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+                        && attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+                });
+            if traverse {
+                queue.push_back(child.path());
             }
-            if entry.name.to_lowercase().contains(&needle) {
+            if child
+                .file_name()
+                .to_string_lossy()
+                .to_lowercase()
+                .contains(&needle)
+                && let Ok(entry) = Entry::from_path(child.path())
+            {
                 entries.push(entry);
             }
             if entries.len() >= RESULT_LIMIT as usize {
@@ -459,10 +467,19 @@ mod tests {
         let root = std::env::temp_dir().join(format!("re-recursive-search-{}", std::process::id()));
         std::fs::create_dir_all(root.join("a/b")).unwrap();
         std::fs::write(root.join("a/b/needle.txt"), b"fixture").unwrap();
+        std::fs::write(root.join("a/b/unrelated.txt"), b"unrelated").unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let result = recursive_names("needle", &root, &cancel).unwrap();
         assert_eq!(result.entries.len(), 1);
         assert_eq!(result.entries[0].path, root.join("a/b/needle.txt"));
+        assert_eq!(result.entries[0].size, 7);
+        let directories = recursive_names("a", &root, &cancel).unwrap();
+        assert!(
+            directories
+                .entries
+                .iter()
+                .any(|entry| entry.directory && entry.path == root.join("a"))
+        );
         cancel.store(true, Ordering::Relaxed);
         assert!(recursive_names("needle", &root, &cancel).is_err());
         assert!(!supports_everything(Path::new("\\\\server\\share")));

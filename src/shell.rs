@@ -23,6 +23,67 @@ mod native_menu;
 #[path = "sharing_native.rs"]
 mod sharing_native;
 
+// COM registers one filter per process. Limit its decision to the threads
+// building or tracking a context menu. Other Explorer processes are unaffected.
+thread_local! {
+    static FILTER_MENU_ACTIVATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[implement(IActivationFilter)]
+struct MenuActivationFilter;
+
+impl IActivationFilter_Impl for MenuActivationFilter_Impl {
+    fn HandleActivation(
+        &self,
+        _: u32,
+        class: *const windows::core::GUID,
+    ) -> windows::core::Result<windows::core::GUID> {
+        // YunShellExtV164.dll, verified blocking the native menu enumeration.
+        const YUN_SHELL_EXT: windows::core::GUID =
+            windows::core::GUID::from_u128(0x6d85624f_305a_491d_8848_c1927aa0d790);
+        if FILTER_MENU_ACTIVATIONS.with(std::cell::Cell::get)
+            && !class.is_null()
+            && unsafe { *class == YUN_SHELL_EXT }
+        {
+            return Err(E_ACCESSDENIED.into());
+        }
+        // Pass the requested class through unchanged; never substitute GUID_NULL.
+        Ok(if class.is_null() {
+            windows::core::GUID::zeroed()
+        } else {
+            unsafe { *class }
+        })
+    }
+}
+
+struct MenuActivationScope(bool);
+
+impl MenuActivationScope {
+    fn enter() -> Result<Self> {
+        static REGISTERED: std::sync::OnceLock<windows::core::Result<()>> =
+            std::sync::OnceLock::new();
+        REGISTERED
+            .get_or_init(|| {
+                let filter: IActivationFilter = MenuActivationFilter.into();
+                unsafe { CoRegisterActivationFilter(&filter)? };
+                // COM holds the pointer for the lifetime of this process.
+                std::mem::forget(filter);
+                Ok(())
+            })
+            .clone()
+            .context("Could not register the native menu extension filter")?;
+        Ok(Self(
+            FILTER_MENU_ACTIVATIONS.with(|active| active.replace(true)),
+        ))
+    }
+}
+
+impl Drop for MenuActivationScope {
+    fn drop(&mut self) {
+        FILTER_MENU_ACTIVATIONS.with(|active| active.set(self.0));
+    }
+}
+
 /// Resolve portable-device PIDL paths as well as ordinary parsing names.
 fn is_folder(path: &Path) -> bool {
     if crate::shell_folder::is_shell_path(path) {
@@ -581,6 +642,8 @@ pub struct MenuDismissal(std::sync::Arc<std::sync::Mutex<MenuDismissalState>>);
 #[derive(Default)]
 struct MenuDismissalState {
     dismissed: bool,
+    abandoned: bool,
+    tracking_started: bool,
     popup_owner: Option<isize>,
 }
 
@@ -589,6 +652,26 @@ thread_local! {
 }
 
 impl MenuDismissal {
+    pub fn is_same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Stop waiting for extension enumeration. The STA still owns its COM
+    /// objects and may finish later; no second native menu starts in parallel.
+    pub fn abandon_preparation(&self) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.tracking_started {
+            return false;
+        }
+        state.dismissed = true;
+        state.abandoned = true;
+        true
+    }
+
+    pub fn abandoned(&self) -> bool {
+        self.0.lock().unwrap().abandoned
+    }
+
     pub fn dismiss(&self) {
         let mut state = self.0.lock().unwrap();
         state.dismissed = true;
@@ -610,6 +693,7 @@ impl MenuDismissal {
         if state.dismissed {
             return false;
         }
+        state.tracking_started = true;
         state.popup_owner = Some(owner.0 as isize);
         true
     }
@@ -1349,6 +1433,17 @@ fn execute_one_shot(request: Request) -> Result<String> {
 }
 #[cfg(test)]
 mod protocol_tests {
+    #[test]
+    fn menu_timeout_cannot_cancel_an_interactive_popup() {
+        let loading = super::MenuDismissal::default();
+        let showing = super::MenuDismissal::default();
+        assert!(showing.begin_tracking(super::HWND::default()));
+        assert!(!showing.abandon_preparation());
+        assert!(!showing.abandoned());
+        assert!(loading.abandon_preparation());
+        assert!(loading.abandoned());
+        assert!(!loading.begin_tracking(super::HWND::default()));
+    }
     #[test]
     fn early_menu_dismissal_is_scoped_to_one_request() {
         let first = super::MenuDismissal::default();
@@ -3542,6 +3637,7 @@ fn context_menu_options(
     quick_access_pinned: bool,
     app_owner: Option<HWND>,
 ) -> Result<String> {
+    let _activation_scope = MenuActivationScope::enter()?;
     let mut output = String::new();
     macro_rules! emit {
         ($($arg:tt)*) => {{
@@ -3568,36 +3664,30 @@ fn context_menu_options(
         // layered: a freshly created layered window that the compositor has not
         // shown yet makes the Shell cancel the first menu it owns (the retry used
         // to succeed only because the window had been composed by then).
-        // In-process the owner is a *child* of the application window: child windows
-        // share the main window's activation, so the main window keeps its DWM
-        // active frame (shadow) while the menu is open. A separate top-level popup
-        // took activation and made the frame flicker.
-        let in_process = app_owner.is_some();
+        // Keep the STA host independent during Shell extension enumeration.
+        // Cross-thread parenting connects Win32 input queues and can make an
+        // extension blocked in QueryContextMenu stall the application window.
+        // The caller's owner remains in the request and is attached to this same
+        // HWND before tracking, preserving native menu activation.
         let hwnd = CreateWindowExW(
-            if in_process {
-                WINDOW_EX_STYLE(0)
-            } else {
-                WS_EX_TOOLWINDOW
-            },
+            WS_EX_TOOLWINDOW,
             class,
             w!("Rust Explorer"),
-            if in_process {
-                WS_CHILD | WS_VISIBLE
+            if inspect || app_owner.is_some() {
+                WS_POPUP
             } else {
-                WS_POPUP | if inspect { WINDOW_STYLE(0) } else { WS_VISIBLE }
+                WS_POPUP | WS_VISIBLE
             },
             x,
             y,
             1,
             1,
-            // Owned by the application window when the menu runs in-process.
-            app_owner,
+            None,
             None,
             Some(HINSTANCE(module.0)),
             None,
         )?;
         let _owner = MenuWindow(hwnd);
-        menu_trace("menu: owner window ready");
         menu_trace("menu: owner window ready");
         let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
         if let Some(dark) = dark {
@@ -3792,11 +3882,11 @@ fn context_menu_options(
         {
             return Ok(output);
         }
-        let _ = ShowWindow(hwnd, SW_SHOW);
         // Only a helper process has to fight for the foreground. In-process the
         // application is already active, and claiming it would drop the main
         // window's active frame for as long as the menu is open.
         if app_owner.is_none() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
             claim_menu_foreground(hwnd);
         }
         menu_trace(format!(
@@ -3831,13 +3921,23 @@ fn context_menu_options(
             )?
         } else {
             let dismissal = MENU_DISMISSAL.with(|slot| slot.borrow().clone());
-            if app_owner.is_some() && !IsWindow(Some(hwnd)).as_bool()
+            if app_owner.is_some_and(|owner| !IsWindow(Some(owner)).as_bool())
                 || dismissal
                     .as_ref()
                     .is_some_and(|state| !state.begin_tracking(hwnd))
             {
                 menu_trace("host: skipped dismissed menu before tracking");
                 return Ok(output);
+            }
+            if let Some(owner) = app_owner {
+                SetWindowLongW(hwnd, GWL_STYLE, WS_CHILD.0 as i32);
+                let result = SetParent(hwnd, Some(owner));
+                if GetParent(hwnd).ok() != Some(owner) {
+                    result.context("Could not attach the native menu to its owner")?;
+                    bail!("Native menu owner changed during attachment");
+                }
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                menu_trace("host: attached to application owner");
             }
             let command = TrackPopupMenuEx(
                 popup.0,
@@ -3850,6 +3950,18 @@ fn context_menu_options(
             .0 as u32;
             if let Some(state) = dismissal {
                 state.0.lock().unwrap().popup_owner = None;
+            }
+            if app_owner.is_some() && IsWindow(Some(hwnd)).as_bool() {
+                // Extension callbacks and COM releases after tracking should
+                // also run without sharing the main window's input queue.
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                // The user already chose a command; a detach failure must not
+                // discard it. The host window is destroyed right after anyway.
+                if let Err(error) = SetParent(hwnd, None) {
+                    menu_trace(format!("host: detach failed: {error:?}"));
+                } else {
+                    SetWindowLongW(hwnd, GWL_STYLE, WS_POPUP.0 as i32);
+                }
             }
             command
         };

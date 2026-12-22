@@ -9,7 +9,7 @@
 
 <p align="center"><img src="docs/screenshot.jpg" width="880" alt="Rust Explorer 深色主题界面：多标签、面包屑地址栏、驱动器容量卡片、左侧导航树与状态栏"></p>
 
-**0.8.16** 修复完整系统菜单取消后快捷键失效的问题，隔离快速访问固定命令，并减少列表选择时的临时分配。 [中文发行说明](docs/v0.8.16.md)
+**0.9.0** 新增默认文件夹视图，改进窗口恢复、大小统计、拖放和完整系统菜单。默认文件夹接管仍有已知问题。 [中文发行说明](docs/v0.9.0.md)
 
 > [!WARNING]
 > **Windows 原生右键菜单仍存在已知问题，尚未完全修复。** 部分 Windows 10 环境下文件菜单的深浅色或样式仍可能不一致；不同系统与 Shell 扩展的表现也可能不同。本次为阶段性更新，请勿视为菜单问题已全部解决。
@@ -37,7 +37,7 @@
 
 从 [Releases](https://github.com/Mingcodeingmiao/rust-explorer/releases) 下载 Windows x64 ZIP，**完整解压**后运行 `rust-explorer.exe`，通常无需管理员权限。发行文件目前未签名，请比对同版本 `SHA256SUMS.txt`。
 
-Everything 集成需要已安装、可用的 Everything 客户端。不接管 Win+E。默认文件夹浏览器（0.7.3 起）需在常规选项中主动试用，仅关联普通文件夹和驱动器，包含原值备份、120 秒试用保护和恢复入口，详见[使用与恢复说明](docs/default-folder-browser.md)。安装或启动不会自动开启关联。配置与图像缓存位于 `%LOCALAPPDATA%\RustExplorer`。
+Everything 集成需要已安装、可用的 Everything 客户端。可在文件夹选项的「高级」页设为默认文件夹浏览器，适用于当前用户的普通文件夹和驱动器。启用时备份原关联，可以随时恢复，详见[使用与恢复说明](docs/default-folder-browser.md)。配置与图像缓存位于 `%LOCALAPPDATA%\RustExplorer`。
 
 ## 从源码构建
 

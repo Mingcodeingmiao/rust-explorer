@@ -16,12 +16,12 @@ pub fn mode(control: bool, shift: bool, alt: bool) -> TransferMode {
 }
 
 pub fn allows(paths: &[PathBuf], target: &Path, _mode: TransferMode) -> bool {
+    let target = PathBuf::from(target.to_string_lossy().to_lowercase());
     !paths.is_empty()
         && !paths.iter().any(|source| {
             // Windows path comparisons are case insensitive. This check is
             // lexical only; the Shell remains responsible for reparse points.
             let source = PathBuf::from(source.to_string_lossy().to_lowercase());
-            let target = PathBuf::from(target.to_string_lossy().to_lowercase());
             // A drop into the source's own folder is accepted here and turned
             // into "源和目标相同，已忽略" by the drop handler, so the user gets
             // a prompt instead of a silent no-op/rejected drop.

@@ -365,7 +365,17 @@ mod tests {
         drop(prepared);
         fs::remove_file(current)?;
         fs::remove_file(download.path)?;
-        fs::remove_dir(root)?;
+        // Windows can briefly keep deleted files visible to directory cleanup.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match fs::remove_dir(&root) {
+                Ok(()) => break,
+                Err(error) if error.raw_os_error() == Some(145) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => return Err(error).context("Remove empty update test directory"),
+            }
+        }
         Ok(())
     }
 }

@@ -122,7 +122,7 @@ impl Explorer {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if self.system_menu_dismissal.is_some() || shell::menu_active() {
+        if self.system_menu_dismissal.is_some() {
             return;
         }
         rust_explorer::file_tip::hide_current();
@@ -132,7 +132,7 @@ impl Explorer {
         self.popup = None;
         self.submenu = None;
         self.nested_submenu = None;
-        if self.settings.full_system_menu && volumes::is_computer(&path) {
+        if self.settings.full_system_menu && !shell::menu_active() && volumes::is_computer(&path) {
             let (x, y) = shell::cursor();
             self.run_shell(
                 shell::Request::ComputerMenu {
@@ -145,6 +145,7 @@ impl Explorer {
                 cx,
             );
         } else if self.settings.full_system_menu
+            && !shell::menu_active()
             && !special(&path)
             && !path.to_string_lossy().starts_with("shell:")
         {
@@ -1145,7 +1146,7 @@ impl Explorer {
                                         .on_drop(cx.listener(move |v, drag: &DragFiles, w, cx| {
                                             cx.stop_propagation();
                                             v.confirm_drop(
-                                                drag.paths.clone(),
+                                                drag.snapshot(),
                                                 drop_path.clone(),
                                                 w.modifiers(),
                                                 cx,
@@ -1549,7 +1550,7 @@ impl Explorer {
             )
             .on_drop(cx.listener(move |v, drag: &DragFiles, w, cx| {
                 cx.stop_propagation();
-                v.confirm_drop(drag.paths.clone(), drop_path.clone(), w.modifiers(), cx);
+                v.confirm_drop(drag.snapshot(), drop_path.clone(), w.modifiers(), cx);
             }))
             .on_drop(cx.listener(move |v, drag: &ExternalPaths, w, cx| {
                 cx.stop_propagation();
@@ -1916,7 +1917,7 @@ impl Explorer {
                                     cx.listener(move |v, e: &MouseDownEvent, _, cx| {
                                         cx.stop_propagation();
                                         v.volume_columns_resize =
-                                            Some((index, e.position.x.into(), width));
+                                            Some(ColumnResize::new(index, e.position, width));
                                     }),
                                 )
                                 .on_click(|_, _, cx| cx.stop_propagation()),

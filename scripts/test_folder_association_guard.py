@@ -72,46 +72,42 @@ def main():
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry_root + "\\Directory\\shell") as key:
             winreg.SetValueEx(key, "", 0, winreg.REG_EXPAND_SZ, "OriginalBrowser")
         original = read("Directory")
-        started = time.monotonic()
-        run("--test-folder-browser", "30")
-        assert read("Directory")[0] == "RustExplorer.Open", f"Trial inactive after {time.monotonic()-started:.2f}s; pending={list(recovery.glob('*'))}; value={read('Directory')}"
+        run("--enable-folder-browser")
         helper = recovery / "recovery" / "rust-explorer.exe"
         assert helper.is_file() and (recovery / "restore.reg").is_file()
-        # The launching CLI is already gone; even removing its owned EXE cannot
-        # prevent the independently copied process from restoring associations.
-        unavailable = exe.with_suffix(".unavailable")
-        exe.rename(unavailable)
-        deadline = time.monotonic() + 40
-        while (recovery / "trial.json").exists() and time.monotonic() < deadline:
-            time.sleep(0.2)
-        assert not (recovery / "trial.json").exists(), "Guard failed to restore expired trial"
-        assert_original()
-        unavailable.rename(exe)
-        print("PASS: launching process exited + original EXE unavailable -> automatic recovery")
-
-        run("--test-folder-browser", "12")
-        deadline = json.loads((recovery / "trial.json").read_bytes())["deadline"]
-        run("--confirm-folder-browser")
         assert not (recovery / "trial.json").exists()
-        time.sleep(max(0, deadline - time.time()) + 1)
+        original_backup = (recovery / "backup.json").read_bytes()
+        helper.write_bytes(b"damaged fixture")
+        run("--enable-folder-browser")
+        assert helper.stat().st_size == exe.stat().st_size
+        helper.unlink()
+        run("--enable-folder-browser")
+        assert helper.is_file()
+        run("--enable-folder-browser")
+        assert (recovery / "backup.json").read_bytes() == original_backup
         diagnostics = json.loads(run("--folder-association-status").stdout)
-        assert not diagnostics["trial"]
+        assert not diagnostics["trial"] and diagnostics["backup_exists"]
         for class_name in ("Directory", "Drive"):
             assert read(class_name)[0] == "RustExplorer.Open"
-            command_key = registry_root + "\\" + class_name + "\\shell\\RustExplorer.Open\\command"
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, command_key) as key:
-                command = winreg.QueryValueEx(key, "")[0]
-                assert Path(command.split('"')[1]).resolve() == exe.resolve()
+            assert diagnostics["registration"][class_name]["matches_running_executable"]
+        unavailable = exe.with_suffix(".unavailable")
+        exe.rename(unavailable)
+        try:
+            diagnostics = json.loads(run("--folder-association-status", executable=helper).stdout)
+            assert read("Directory")[0] == "RustExplorer.Open"
+            assert diagnostics["registration"]["Directory"]["configured_executable_exists"] is False
+            assert "程序已移动或删除" in diagnostics["status"], diagnostics
+            run("--restore-folder-browser", executable=helper)
+            assert_original()
+        finally:
+            unavailable.rename(exe)
+        run("--enable-folder-browser")
         run("--restore-folder-browser", executable=helper)
         assert_original()
-        run("--test-folder-browser", "12")
-        run("--confirm-folder-browser")
-        run("--restore-folder-browser", executable=helper)
-        assert_original()
-        print("PASS: versioned EXE stays associated past deadline; independent restore and re-enable")
+        print("PASS: persistent enable, repeat enable, independent restore after EXE move, and re-enable")
 
         (recovery / "backup.json").write_bytes(b"broken backup")
-        assert run("--test-folder-browser", "8", success=False).returncode != 0
+        assert run("--enable-folder-browser", success=False).returncode != 0
         assert_original()
         (recovery / "backup.json").unlink()
         print("PASS: corrupt backup fails closed")
