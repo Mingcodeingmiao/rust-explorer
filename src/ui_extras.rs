@@ -478,19 +478,21 @@ pub(super) fn open_explorer_request(
     )?;
     if external || native_placement.is_some() {
         // GPUI applies initial visibility after the constructor closure returns.
+        // Post placement changes to the window message loop so Win32 WM_SIZE
+        // notifications do not re-enter GPUI while `handle.update` holds its
+        // mutable borrow (which leaves the SwapChain stuck at the normal rect).
         cx.defer(move |cx| {
-            let _ = handle.update(cx, |_, window, _| {
-                if let Some(hwnd) = native_hwnd(window) {
-                    if let Some((rect, maximized)) = native_placement {
-                        rust_explorer::window_frame::restore_screen_placement(
-                            hwnd, rect, maximized,
-                        );
-                    }
-                    if external {
-                        rust_explorer::instance::reveal_window(hwnd);
-                    }
-                }
-            });
+            let hwnd = handle
+                .update(cx, |_, window, _| native_hwnd(window))
+                .ok()
+                .flatten();
+            if let Some(hwnd) = hwnd {
+                rust_explorer::window_frame::schedule_restore_screen_placement(
+                    hwnd,
+                    native_placement,
+                    external,
+                );
+            }
         });
     }
     Ok(handle)
