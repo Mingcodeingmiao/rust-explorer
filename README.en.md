@@ -4,7 +4,7 @@ A native Windows file manager built with **Rust and GPUI**, without a browser or
 
 [中文](README.md) · [Downloads](https://github.com/Mingcodeingmiao/rust-explorer/releases) · [Changelog](CHANGELOG.md) · [Known limitations](KNOWN_ISSUES.md)
 
-Version **0.9.0** adds a default folder view and improves window restoration, size calculation, drag and drop, and native menus. Default folder associations have known limitations. [Release notes (Chinese)](docs/v0.9.0.md)
+Version **0.9.1** improves deletion and Recycle Bin actions, reorganizes Folder Options, and fixes overflow in localized labels. [Release notes (Chinese)](docs/v0.9.1.md)
 
 > [!WARNING]
 > **Windows native context menus still have known issues and are not fully fixed.** Some Windows 10 environments may still show inconsistent light/dark styling for file menus. Behavior varies with Windows versions and installed Shell extensions. This is an incremental update, not a complete context-menu fix.

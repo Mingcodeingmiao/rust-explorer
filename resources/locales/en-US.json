@@ -393,5 +393,12 @@
   "界面语言": "Interface language",
   "请先进入便携设备的内部存储或存储卡": "Open the portable device's internal storage or memory card first.",
   "默认查看方式": "Default view mode",
-  "用于未单独设置查看方式的普通文件夹；已记住的文件夹视图可在下方重置。": "Used for ordinary folders without a saved view; reset remembered folder views below."
+  "用于未单独设置查看方式的普通文件夹；已记住的文件夹视图可在下方重置。": "Used for ordinary folders without a saved view; reset remembered folder views below.",
+  "新标签页打开位置": "Open new tabs to",
+  "当前文件夹": "Current folder",
+  "导航与标签页": "Navigation and tabs",
+  "文件操作": "File operations",
+  "语言与更新": "Language and updates",
+  "移到回收站前确认": "Confirm before moving items to the Recycle Bin",
+  "关闭后，普通删除会直接移到回收站。永久删除和清空回收站仍需确认。": "When off, Delete moves items straight to the Recycle Bin. Permanent deletion and emptying the Recycle Bin still require confirmation."
 }

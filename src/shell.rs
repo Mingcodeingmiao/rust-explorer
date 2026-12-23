@@ -2224,7 +2224,9 @@ pub fn dispatch(request: Request) -> Result<()> {
             let _cancel = attach_cancellation(&op)?;
             // Deliberately omit ALLOWUNDO, ADDUNDORECORD and RECYCLEONDELETE.
             // Never retry this operation through Request::Delete on failure.
-            op.SetOperationFlags(FILEOPERATION_FLAGS(FOF_NOCONFIRMATION.0))?;
+            op.SetOperationFlags(FILEOPERATION_FLAGS(
+                FOF_NOCONFIRMATION.0 | quiet_single_file_delete(&paths),
+            ))?;
             // SetProgressMessage is documented as not implemented. Keep the
             // system-provided Unicode progress caption instead.
             for path in paths {
@@ -2266,10 +2268,13 @@ pub fn dispatch(request: Request) -> Result<()> {
                     FOF_ALLOWUNDO.0
                         | FOFX_ADDUNDORECORD.0
                         | FOFX_RECYCLEONDELETE.0
+                        | FOF_NOCONFIRMATION.0
                         | FOF_WANTNUKEWARNING.0,
                 )
             };
-            op.SetOperationFlags(flags)?;
+            op.SetOperationFlags(FILEOPERATION_FLAGS(
+                flags.0 | quiet_single_file_delete(&paths),
+            ))?;
             for path in paths {
                 let item = item(&path)?;
                 op.DeleteItem(&item, None)?;
@@ -2558,6 +2563,25 @@ unsafe fn put_data(format: u32, bytes: &[u8]) -> Result<()> {
 }
 /// A drive without a usable recycle bin (many USB sticks, network shares)
 /// must be treated as permanent deletion before the operation starts.
+/// Avoid briefly putting a progress window in front of a simple local deletion.
+fn quiet_single_file_delete(paths: &[PathBuf]) -> u32 {
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+    let [path] = paths else { return 0 };
+    if crate::shell_folder::is_shell_path(path)
+        || !path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+    {
+        return 0;
+    }
+    let mut root = [0u16; 32768];
+    let fixed = unsafe {
+        GetVolumePathNameW(PCWSTR(wide(path).as_ptr()), &mut root).is_ok()
+            && GetDriveTypeW(PCWSTR(root.as_ptr())) == 3 // DRIVE_FIXED
+    };
+    if fixed { FOF_SILENT.0 } else { 0 }
+}
+
 pub fn can_recycle(paths: &[PathBuf]) -> bool {
     use windows::Win32::UI::Shell::{SHQUERYRBINFO, SHQueryRecycleBinW};
     unsafe {

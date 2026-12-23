@@ -3227,7 +3227,7 @@ impl Explorer {
                             if v.sort == column {
                                 !v.descending
                             } else {
-                                false
+                                column == Sort::Size && v.usage_enabled
                             },
                             cx,
                         );
@@ -4700,6 +4700,23 @@ impl Explorer {
                     ]
                 }
             }
+            "recycle-background-menu" => vec![
+                MenuItem::new("empty-recycle-bin", rust_explorer::i18n::text("清空回收站"))
+                    .enable(!self.busy),
+                MenuItem::separator(),
+                MenuItem::new("submenu:view-menu", rust_explorer::i18n::text("查看")),
+                MenuItem::new("submenu:sort-menu", rust_explorer::i18n::text("排序")),
+                MenuItem::new("submenu:group", rust_explorer::i18n::text("分组依据")),
+                MenuItem::new("refresh-folder", rust_explorer::i18n::text("刷新")),
+                MenuItem::new("system-menu", rust_explorer::i18n::text("显示完整系统菜单")),
+            ],
+            "recycle-nav-menu" => vec![
+                MenuItem::new("nav-tab", rust_explorer::i18n::text("在新标签页中打开")),
+                MenuItem::new("nav-window", rust_explorer::i18n::text("在新窗口中打开")),
+                MenuItem::separator(),
+                MenuItem::new("empty-recycle-bin", rust_explorer::i18n::text("清空回收站"))
+                    .enable(!self.busy),
+            ],
             "background-menu" => vec![
                 MenuItem::new("undo", rust_explorer::i18n::text("撤销    Ctrl+Z"))
                     .enable(!self.undo_stack.is_empty() && !self.busy),
@@ -6006,6 +6023,9 @@ impl Explorer {
             }
             "open-powershell" => self.open_current_console(shell::Console::PowerShell, cx),
             "system-menu" => self.system_menu(cx),
+            "empty-recycle-bin" if !self.busy => {
+                self.run_shell(shell::Request::EmptyRecycleBin, cx);
+            }
             "grant-access" | "remove-access" | "advanced-share" => {
                 let path = self
                     .paths()
@@ -6577,27 +6597,62 @@ impl Explorer {
     pub(super) fn render_options(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let settings = self.options.as_ref().unwrap();
-        let mut tabs = div()
-            .flex()
+        let categories = [
+            ("常规", "home"),
+            ("查看", "view"),
+            ("导航与标签页", "folder"),
+            ("搜索", "search"),
+            ("高级", "settings"),
+            ("文件操作", "delete"),
+            ("语言与更新", "refresh"),
+        ];
+        let compact_categories = self.window_width < 620.;
+        let mut categories_panel = div()
+            .id("options-categories")
+            .w(ui(if compact_categories { 124. } else { 166. }))
+            .min_h_0()
+            .overflow_y_scroll()
             .flex_shrink_0()
+            .flex()
+            .flex_col()
             .gap_1()
-            .border_b_1()
+            .pr_2()
+            .border_r_1()
             .border_color(rgb(t.border));
-        for (index, label) in [
-            rust_explorer::i18n::text("常规"),
-            rust_explorer::i18n::text("查看"),
-            rust_explorer::i18n::text("细节"),
-            rust_explorer::i18n::text("搜索"),
-            rust_explorer::i18n::text("高级"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            tabs = tabs.child(
-                button(("option-tab", index), *label, t)
-                    .when(self.options_page == index, |d| d.bg(rgb(t.selection)))
+        for (index, (label, icon)) in categories.iter().enumerate() {
+            let selected = self.options_page == index;
+            categories_panel = categories_panel.child(
+                div()
+                    .id(("option-tab", index))
+                    .w_full()
+                    .min_w_0()
+                    .min_h(ui(34.))
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_1()
+                    .rounded(ui(5.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(rgb(t.hover)))
+                    .when(selected, |d| {
+                        d.bg(rgb(t.selection))
+                            .border_l_2()
+                            .border_color(rgb(t.accent))
+                    })
+                    .when(!compact_categories, |d| d.child(visual::icon(icon, t.text)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .child(rust_explorer::i18n::text(label)),
+                    )
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.options_page = index;
+                        v.options_scroll.set_offset(point(px(0.), px(0.)));
+                        v.language_menu_open = false;
                         cx.notify();
                     })),
             );
@@ -6614,7 +6669,7 @@ impl Explorer {
             .flex()
             .flex_col()
             .gap_2();
-        if self.options_page == 0 {
+        if self.options_page == 6 {
             let selected = rust_explorer::i18n::Language::from_tag(&settings.language);
             let mut languages = div().flex().flex_col().gap_1().child(
                 button(
@@ -6768,6 +6823,47 @@ impl Explorer {
                 .child(div().py_2().child(rust_explorer::i18n::text("启动时打开")))
                 .child(startup);
         }
+        if self.options_page == 2 {
+            use rust_explorer::settings::NewTabPage;
+            let mut destinations = div().flex().flex_wrap().gap_2();
+            for (id, page, label) in [
+                (
+                    "new-tab-quick-access",
+                    NewTabPage::QuickAccess,
+                    rust_explorer::i18n::text("快速访问"),
+                ),
+                (
+                    "new-tab-current",
+                    NewTabPage::CurrentFolder,
+                    rust_explorer::i18n::text("当前文件夹"),
+                ),
+                (
+                    "new-tab-computer",
+                    NewTabPage::ThisPc,
+                    rust_explorer::i18n::text("此电脑"),
+                ),
+            ] {
+                destinations = destinations.child(
+                    button(id, label, t)
+                        .when(settings.new_tab_destination() == page, |d| {
+                            d.bg(rgb(t.selection))
+                        })
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(draft) = &mut v.options {
+                                draft.new_tab_page = Some(page);
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            body = body
+                .child(
+                    div()
+                        .py_2()
+                        .child(rust_explorer::i18n::text("新标签页打开位置")),
+                )
+                .child(destinations);
+        }
         let options: Vec<(&str, &str, bool)> = match self.options_page {
             0 => vec![
                 (
@@ -6780,13 +6876,18 @@ impl Explorer {
                     rust_explorer::i18n::text("在新窗口中打开文件夹"),
                     settings.separate_process,
                 ),
+            ],
+            1 => vec![
+                (
+                    "folders-first",
+                    rust_explorer::i18n::text("始终将文件夹排列在文件前面"),
+                    settings.folders_first,
+                ),
                 (
                     "remember",
                     rust_explorer::i18n::text("记住每个文件夹的查看方式"),
                     settings.remember_views,
                 ),
-            ],
-            1 => vec![
                 (
                     "extensions",
                     rust_explorer::i18n::text("显示已知文件类型的扩展名"),
@@ -6818,11 +6919,6 @@ impl Explorer {
                     settings.compact,
                 ),
                 (
-                    "full-system-menu",
-                    rust_explorer::i18n::text("右键直接显示完整系统菜单"),
-                    settings.full_system_menu,
-                ),
-                (
                     "full-path",
                     rust_explorer::i18n::text("在窗口标题栏和标签页中显示完整路径"),
                     settings.full_path,
@@ -6845,19 +6941,9 @@ impl Explorer {
                     settings.quick_access_new_tab,
                 ),
                 (
-                    "new-tab-this-pc",
-                    rust_explorer::i18n::text("新标签页打开此电脑（关闭时打开当前目录）"),
-                    settings.new_tab_this_pc,
-                ),
-                (
                     "shift-open-tab",
                     rust_explorer::i18n::text("按住 Shift 打开文件夹时在新标签页中打开"),
                     settings.shift_open_tab,
-                ),
-                (
-                    "folders-first",
-                    rust_explorer::i18n::text("始终将文件夹排列在文件前面"),
-                    settings.folders_first,
                 ),
                 (
                     "focus-existing-tab",
@@ -6865,6 +6951,18 @@ impl Explorer {
                         "在新标签页中打开文件夹时，若已有同一目录的标签页则直接切换过去",
                     ),
                     settings.focus_existing_tab,
+                ),
+            ],
+            5 => vec![
+                (
+                    "confirm-recycle-delete",
+                    rust_explorer::i18n::text("移到回收站前确认"),
+                    settings.confirm_recycle_delete,
+                ),
+                (
+                    "full-system-menu",
+                    rust_explorer::i18n::text("右键直接显示完整系统菜单"),
+                    settings.full_system_menu,
                 ),
             ],
             _ => vec![],
@@ -7063,6 +7161,17 @@ impl Explorer {
                 .child(button("resource-folder", rust_explorer::i18n::text("选择资源目录"), t).on_click(cx.listener(|v, _, _, cx| v.choose_resources(true, cx))))
                 .child(button("resource-reset", rust_explorer::i18n::text("使用当前系统"), t).on_click(cx.listener(|v, _, _, cx| v.load_resources(None, cx)))));
         }
+        if self.options_page == 5 {
+            body = body.child(
+                div()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_color(rgb(t.muted))
+                    .child(rust_explorer::i18n::text(
+                        "关闭后，普通删除会直接移到回收站。永久删除和清空回收站仍需确认。",
+                    )),
+            );
+        }
         for (id, label, checked) in options {
             body = body.child(self.setting_row(id, label, checked, cx));
         }
@@ -7112,7 +7221,7 @@ impl Explorer {
             .justify_center()
             .child(
                 div()
-                    .w(ui(580.))
+                    .w(ui(720.))
                     .min_w_0()
                     .max_w_full()
                     .h(ui(540.))
@@ -7140,7 +7249,6 @@ impl Explorer {
                                 },
                             ))),
                     )
-                    .child(tabs)
                     .child(
                         div()
                             .relative()
@@ -7149,12 +7257,29 @@ impl Explorer {
                             .min_h_0()
                             .overflow_hidden()
                             .flex()
-                            .child(body.pr_4())
-                            .child(self.auxiliary_scrollbar(
-                                self.options_scroll.clone(),
-                                "options-scrollbar",
-                                cx,
-                            )),
+                            .gap_3()
+                            .child(categories_panel)
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div().w_full().min_w_0().flex_shrink_0().whitespace_normal().text_size(ui(19.)).child(
+                                            rust_explorer::i18n::text(categories[self.options_page].0),
+                                        ),
+                                    )
+                                    .child(body.pr_4())
+                                    .child(self.auxiliary_scrollbar(
+                                        self.options_scroll.clone(),
+                                        "options-scrollbar",
+                                        cx,
+                                    )),
+                            ),
                     )
                     .child(
                         div()
@@ -7184,6 +7309,8 @@ impl Explorer {
                                 div()
                                     .flex()
                                     .flex_wrap()
+                                    .min_w_0()
+                                    .max_w_full()
                                     .gap_2()
                                     .child(
                                         button("options-ok", rust_explorer::i18n::text("确定"), t)
@@ -7213,9 +7340,11 @@ impl Explorer {
 fn toggle_option(settings: &mut Settings, id: &str) {
     match id {
         "quick-access-new-tab" => settings.quick_access_new_tab = !settings.quick_access_new_tab,
-        "new-tab-this-pc" => settings.new_tab_this_pc = !settings.new_tab_this_pc,
         "blank-double-click-up" => settings.blank_double_click_up = !settings.blank_double_click_up,
         "single" => settings.single_click = !settings.single_click,
+        "confirm-recycle-delete" => {
+            settings.confirm_recycle_delete = !settings.confirm_recycle_delete
+        }
         "shift-open-tab" => settings.shift_open_tab = !settings.shift_open_tab,
         "separate" => settings.separate_process = !settings.separate_process,
         "remember" => settings.remember_views = !settings.remember_views,
