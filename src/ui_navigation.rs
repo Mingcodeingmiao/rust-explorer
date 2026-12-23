@@ -203,7 +203,9 @@ impl Explorer {
                                     .any(|(_, quick_path)| quick_path == &path))
                     });
             self.popup = Some((
-                if quick_access_entry {
+                if rust_explorer::shell_folder::is_recycle_bin_path(&path) {
+                    "recycle-nav-menu"
+                } else if quick_access_entry {
                     "quick-menu"
                 } else {
                     "tree-menu"
@@ -901,11 +903,6 @@ impl Explorer {
                 .unwrap_or_else(|| PathBuf::from("C:\\")),
             "pictures",
         );
-        add(
-            rust_explorer::i18n::text("回收站"),
-            PathBuf::from("shell:RecycleBinFolder"),
-            "recycle-bin",
-        );
         add("", PathBuf::new(), "");
         rows.push(NavRow {
             label: rust_explorer::i18n::text("快速访问").into(),
@@ -919,7 +916,18 @@ impl Explorer {
             .tree_open
             .contains(&PathBuf::from("::QuickAccessCollapsed"))
         {
-            for (name, path) in self.quick_access_items() {
+            let mut items = self.quick_access_items();
+            items.retain(|(_, path)| !rust_explorer::shell_folder::is_recycle_bin_path(path));
+            let recycle_index = items
+                .iter()
+                .rposition(|(_, path)| self.places.iter().any(|(_, known)| known == path))
+                .map_or(0, |index| index + 1);
+            items.insert(
+                recycle_index,
+                ("回收站".into(), PathBuf::from("shell:RecycleBinFolder")),
+            );
+            for (name, path) in items {
+                let recycle = rust_explorer::shell_folder::is_recycle_bin_path(&path);
                 let known_name = self
                     .places
                     .iter()
@@ -933,13 +941,15 @@ impl Explorer {
                     "图片" => "pictures",
                     "音乐" => "music",
                     "视频" => "videos",
+                    _ if recycle => "recycle-bin",
                     _ => "folder",
                 };
                 rows.push(NavRow {
-                    label: if self
-                        .places
-                        .iter()
-                        .any(|(label, known_path)| known_path == &path && label == &name)
+                    label: if recycle
+                        || self
+                            .places
+                            .iter()
+                            .any(|(label, known_path)| known_path == &path && label == &name)
                     {
                         rust_explorer::i18n::text(&name).to_owned()
                     } else {

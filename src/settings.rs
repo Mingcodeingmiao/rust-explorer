@@ -235,6 +235,14 @@ pub struct WindowPlacement {
     pub screen_rect: Option<[i32; 4]>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NewTabPage {
+    QuickAccess,
+    CurrentFolder,
+    ThisPc,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -256,10 +264,14 @@ pub struct Settings {
     pub thumbnail_cache_directory: Option<PathBuf>,
     pub wrap_names: bool,
     pub single_click: bool,
+    pub confirm_recycle_delete: bool,
     #[serde(alias = "shift_new_tab")]
     pub shift_open_tab: bool,
     pub quick_access_new_tab: bool,
     pub new_tab_this_pc: bool,
+    // A missing field in saved 0.9.0 settings keeps the previous checkbox behavior.
+    #[serde(default)]
+    pub new_tab_page: Option<NewTabPage>,
     /// Opening a folder in a new tab jumps to a tab that already shows it.
     pub focus_existing_tab: bool,
     pub startup_page: String,
@@ -311,15 +323,17 @@ impl Default for Settings {
             thumbnail_cache_directory: None,
             wrap_names: true,
             single_click: false,
+            confirm_recycle_delete: false,
             shift_open_tab: false,
-            quick_access_new_tab: true,
+            quick_access_new_tab: false,
             new_tab_this_pc: false,
-            focus_existing_tab: true,
-            startup_page: "home".into(),
+            new_tab_page: Some(NewTabPage::QuickAccess),
+            focus_existing_tab: false,
+            startup_page: "quick-access".into(),
             window_placement: None,
             separate_process: false,
             full_path: false,
-            preview: true,
+            preview: false,
             details_pane: false,
             folders_first: true,
             remember_views: true,
@@ -360,6 +374,14 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub fn new_tab_destination(&self) -> NewTabPage {
+        self.new_tab_page.unwrap_or(if self.new_tab_this_pc {
+            NewTabPage::ThisPc
+        } else {
+            NewTabPage::CurrentFolder
+        })
+    }
+
     /// Apply only changes made since the window (or dialog) took its snapshot.
     pub fn merge_changes(&mut self, before: &Self, after: &Self) {
         macro_rules! replace_changed {
@@ -385,9 +407,11 @@ impl Settings {
             thumbnail_cache_directory,
             wrap_names,
             single_click,
+            confirm_recycle_delete,
             shift_open_tab,
             quick_access_new_tab,
             new_tab_this_pc,
+            new_tab_page,
             focus_existing_tab,
             startup_page,
             window_placement,
@@ -730,18 +754,18 @@ mod volume_column_tests {
         assert_eq!(loaded.columns, ordinary);
     }
     #[test]
-    fn reuse_existing_tab_is_on_by_default_and_persisted() {
-        // Older settings files predate the option: the default must turn it on.
+    fn reuse_existing_tab_is_off_by_default_and_persisted() {
+        // Opening a new tab is independent unless the user opts into tab reuse.
         let missing: super::Settings = serde_json::from_str("{}").unwrap();
-        assert!(missing.focus_existing_tab);
+        assert!(!missing.focus_existing_tab);
         let saved = serde_json::to_string(&missing).unwrap();
         let mut changed = missing.clone();
-        changed.focus_existing_tab = false;
+        changed.focus_existing_tab = true;
         let reloaded: super::Settings = serde_json::from_str(&saved).unwrap();
-        assert!(reloaded.focus_existing_tab);
+        assert!(!reloaded.focus_existing_tab);
         let reloaded: super::Settings =
             serde_json::from_str(&serde_json::to_string(&changed).unwrap()).unwrap();
-        assert!(!reloaded.focus_existing_tab);
+        assert!(reloaded.focus_existing_tab);
     }
     #[test]
     fn contributor_and_local_shift_settings_share_one_state() {
@@ -799,11 +823,34 @@ mod navigation_preferences_tests {
         assert!(changed.listing_requires_reload(&original));
     }
     #[test]
-    fn old_settings_keep_compatible_tab_defaults() {
-        let settings: Settings = serde_json::from_str("{}").unwrap();
-        assert!(settings.quick_access_new_tab);
-        assert!(!settings.new_tab_this_pc);
-        assert_eq!(settings.startup_page, "home");
+    fn recycle_confirmation_defaults_off_and_preserves_explicit_changes() {
+        let baseline: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!baseline.confirm_recycle_delete);
+        let selected = Settings {
+            confirm_recycle_delete: true,
+            ..baseline.clone()
+        };
+        let mut shared = baseline.clone();
+        shared.merge_changes(&baseline, &selected);
+        let loaded: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&shared).unwrap()).unwrap();
+        assert!(loaded.confirm_recycle_delete);
+    }
+    #[test]
+    fn new_settings_follow_explorer_and_legacy_tab_choices_are_preserved() {
+        use super::NewTabPage;
+        let fresh = Settings::default();
+        assert!(!fresh.quick_access_new_tab);
+        assert!(!fresh.preview);
+        assert_eq!(fresh.startup_page, "quick-access");
+        assert_eq!(fresh.new_tab_destination(), NewTabPage::QuickAccess);
+        for (record, expected) in [
+            (r#"{"new_tab_this_pc":false}"#, NewTabPage::CurrentFolder),
+            (r#"{"new_tab_this_pc":true}"#, NewTabPage::ThisPc),
+        ] {
+            let old: Settings = serde_json::from_str(record).unwrap();
+            assert_eq!(old.new_tab_destination(), expected);
+        }
     }
     #[test]
     fn navigation_choices_survive_save_round_trip() {
@@ -811,6 +858,7 @@ mod navigation_preferences_tests {
             let settings = Settings {
                 startup_page: page.into(),
                 new_tab_this_pc: true,
+                new_tab_page: None,
                 quick_access_new_tab: false,
                 ..Settings::default()
             };

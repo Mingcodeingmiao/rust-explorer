@@ -270,7 +270,7 @@ enum Dialog {
     RenameComputer {
         initial: String,
     },
-    Delete(Vec<PathBuf>),
+    RecycleDelete(Vec<PathBuf>),
     PermanentDelete(Vec<PathBuf>),
     Transfer {
         paths: Vec<PathBuf>,
@@ -3057,7 +3057,12 @@ impl Explorer {
         // The hover card must never overlap the menu it was opened next to.
         rust_explorer::file_tip::hide_current();
         if rust_explorer::shell_folder::is_recycle_bin_path(&self.dir()) {
-            self.system_menu(cx);
+            if self.selected.is_empty() {
+                self.show_app_context_menu();
+                cx.notify();
+            } else {
+                self.system_menu(cx);
+            }
             return;
         }
         // The native MTP namespace menu is incomplete and can misbehave. Use
@@ -3085,7 +3090,9 @@ impl Explorer {
     fn show_app_context_menu(&mut self) {
         self.popup = Some((
             if self.selected.is_empty() {
-                if self.dir() == PathBuf::from("::QuickAccess") {
+                if rust_explorer::shell_folder::is_recycle_bin_path(&self.dir()) {
+                    "recycle-background-menu"
+                } else if self.dir() == PathBuf::from("::QuickAccess") {
                     "quick-background-menu"
                 } else if navigation::is_app_virtual(&self.dir()) {
                     "computer-menu"
@@ -3374,7 +3381,7 @@ impl Explorer {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             Dialog::Shortcut => String::new(),
-            Dialog::Delete(_) | Dialog::PermanentDelete(_) | Dialog::Transfer { .. } => {
+            Dialog::RecycleDelete(_) | Dialog::PermanentDelete(_) | Dialog::Transfer { .. } => {
                 String::new()
             }
         };
@@ -3442,7 +3449,7 @@ impl Explorer {
         if !matches!(
             self.dialog,
             Some(
-                Dialog::Delete(_)
+                Dialog::RecycleDelete(_)
                     | Dialog::PermanentDelete(_)
                     | Dialog::ThumbnailCache
                     | Dialog::Shortcut
@@ -3498,7 +3505,7 @@ impl Explorer {
                     );
                 }
             }
-            Dialog::Delete(paths) => self.run_shell(shell::Request::Delete { paths }, cx),
+            Dialog::RecycleDelete(paths) => self.run_shell(shell::Request::Delete { paths }, cx),
             Dialog::PermanentDelete(paths) => {
                 self.run_shell(shell::Request::PermanentDelete { paths }, cx)
             }
@@ -3735,19 +3742,21 @@ impl Explorer {
                 .iter()
                 .any(|path| rust_explorer::shell_folder::is_shell_path(path))
                 || !shell::can_recycle(&paths);
-            let dialog = if permanent {
-                Dialog::PermanentDelete(paths)
+            if permanent {
+                self.show_dialog(Dialog::PermanentDelete(paths), window, cx);
+            } else if self.settings.confirm_recycle_delete {
+                self.show_dialog(Dialog::RecycleDelete(paths), window, cx);
             } else {
-                Dialog::Delete(paths)
-            };
-            self.show_dialog(dialog, window, cx);
+                self.run_shell(shell::Request::Delete { paths }, cx);
+            }
         }
     }
     fn new_tab(&mut self, cx: &mut Context<Self>) {
-        let path = if self.settings.new_tab_this_pc {
-            PathBuf::from("::ThisPC")
-        } else {
-            self.dir()
+        use rust_explorer::settings::NewTabPage;
+        let path = match self.settings.new_tab_destination() {
+            NewTabPage::QuickAccess => PathBuf::from("::QuickAccess"),
+            NewTabPage::CurrentFolder => self.dir(),
+            NewTabPage::ThisPc => volumes::computer(),
         };
         let view = built_in_view(&path, self.settings.default_folder_view);
         self.tabs.push(Tab {
@@ -5430,12 +5439,7 @@ impl Render for Explorer {
             .gap_2()
             .px_3()
             .bg(rgb(t.input));
-        for (id, label) in [
-            ("back", "←"),
-            ("forward", "→"),
-            ("up", "↑"),
-            ("refresh", "⟳"),
-        ] {
+        for id in ["back", "forward", "up", "refresh"] {
             // Unavailable navigation is greyed out and does nothing when clicked.
             let enabled = match id {
                 "back" => self.tabs[self.active].history.can_back(),
@@ -5449,26 +5453,23 @@ impl Render for Explorer {
                 "up" => v.go_up(cx),
                 _ => v.refresh_current(cx),
             });
-            nav = nav.child(if id == "refresh" {
-                // Match the other navigation buttons while retaining a centered glyph.
+            nav = nav.child(
                 div()
                     .id(id)
-                    .w(ui(30.))
+                    .w(ui(if id == "refresh" { 30. } else { 40. }))
                     .h(ui(32.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded(ui(4.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(t.hover)))
-                    .child(visual::icon_sized("refresh", t.text, 16.))
-                    .on_click(click)
-            } else {
-                button(id, label, t)
+                    .when(enabled, |d| {
+                        d.cursor_pointer().hover(move |s| s.bg(rgb(t.hover)))
+                    })
                     .when(!enabled, |d| d.opacity(0.35))
-                    .on_click(click)
-            });
+                    .child(visual::icon_sized(id, t.text, 14.))
+                    .on_click(click),
+            );
         }
         let address_width = (logical_width - 492.).max(80.);
         let address = if self.editing_address {
@@ -6621,12 +6622,10 @@ impl Render for Explorer {
                         ),
                         true,
                     ),
-                    Dialog::Delete(paths) => (
-                        rust_explorer::i18n::text("删除文件"),
+                    Dialog::RecycleDelete(paths) => (
+                        rust_explorer::i18n::text("移至回收站"),
                         match paths.as_slice() {
-                            [path] => {
-                                rust_explorer::trf!("是否删除 {}？", item_name(path, &self.entries))
-                            }
+                            [path] => rust_explorer::trf!("是否删除 {}？", item_name(path, &self.entries)),
                             _ => rust_explorer::trf!(
                                 "是否删除这 {} 个项目？\n{}",
                                 paths.len(),
@@ -6716,7 +6715,8 @@ impl Render for Explorer {
                                                 "confirm-dialog",
                                                 if matches!(dialog, Dialog::PermanentDelete(_)) {
                                                     rust_explorer::i18n::text("永久删除")
-                                                } else if matches!(dialog, Dialog::Delete(_)) {
+                                                } else if matches!(dialog, Dialog::RecycleDelete(_))
+                                                {
                                                     rust_explorer::i18n::text("移至回收站")
                                                 } else {
                                                     rust_explorer::i18n::text("确定")
