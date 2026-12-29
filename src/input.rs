@@ -34,6 +34,17 @@ actions!(
     ]
 );
 
+fn utf16_prefix(text: &str, limit: usize) -> &str {
+    let mut used = 0;
+    for (index, ch) in text.char_indices() {
+        used += ch.len_utf16();
+        if used > limit {
+            return &text[..index];
+        }
+    }
+    text
+}
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
@@ -43,6 +54,7 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_lines: Vec<WrappedLine>,
     last_line_starts: Vec<usize>,
+    last_line_offsets: Vec<Pixels>,
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Pixels,
     is_selecting: bool,
@@ -52,6 +64,9 @@ pub struct TextInput {
     /// Hard-wrap display into chunks of this many characters. Content itself
     /// never contains newlines (GPUI's `shape_text` rejects them).
     pub wrap_chars: Option<usize>,
+    pub wrap_breaks: Vec<usize>,
+    pub center_lines: bool,
+    pub max_utf16_units: Option<usize>,
     pub single_line_scroll: bool,
     pub click_to_end: bool,
     pub double_click_select_all: bool,
@@ -70,12 +85,16 @@ impl TextInput {
             marked_range: None,
             last_lines: Vec::new(),
             last_line_starts: Vec::new(),
+            last_line_offsets: Vec::new(),
             last_bounds: None,
             last_line_height: px(20.),
             is_selecting: false,
             compact: false,
             wrap_width: None,
             wrap_chars: None,
+            wrap_breaks: Vec::new(),
+            center_lines: false,
+            max_utf16_units: None,
             single_line_scroll: false,
             click_to_end: false,
             double_click_select_all: false,
@@ -259,7 +278,12 @@ impl TextInput {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace("\n", " "), window, cx);
+            let text = if let Some(limit) = self.max_utf16_units {
+                utf16_prefix(&text, limit)
+            } else {
+                text.as_str()
+            };
+            self.replace_text_in_range(None, &text.replace(['\r', '\n'], " "), window, cx);
         }
     }
 
@@ -277,6 +301,15 @@ impl TextInput {
             ));
             self.replace_text_in_range(None, "", window, cx)
         }
+    }
+
+    fn limit_replacement<'a>(&self, range: &Range<usize>, text: &'a str) -> &'a str {
+        let Some(limit) = self.max_utf16_units else {
+            return text;
+        };
+        let retained = self.content[..range.start].encode_utf16().count()
+            + self.content[range.end..].encode_utf16().count();
+        utf16_prefix(text, limit.saturating_sub(retained))
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -305,7 +338,11 @@ impl TextInput {
         let local = offset.saturating_sub(starts[line_index]);
         line.position_for_index(local.min(line.text.len()), self.last_line_height)
             .map(|position| {
-                position + gpui::point(px(0.), self.last_line_height * line_index as f32)
+                position
+                    + gpui::point(
+                        self.last_line_offsets[line_index],
+                        self.last_line_height * line_index as f32,
+                    )
             })
     }
 
@@ -330,7 +367,8 @@ impl TextInput {
         let line_index = ((local_y / self.last_line_height).floor() as usize).min(lines.len() - 1);
         let start = self.last_line_starts[line_index];
         let line = &lines[line_index];
-        let local_x = position.x - bounds.left() + self.scroll_x;
+        let local_x =
+            position.x - bounds.left() + self.scroll_x - self.last_line_offsets[line_index];
         if local_x <= px(0.) || line.text.is_empty() {
             return start;
         }
@@ -466,6 +504,7 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        let new_text = self.limit_replacement(&range, new_text);
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
@@ -489,6 +528,7 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
+        let new_text = self.limit_replacement(&range, new_text);
         self.content =
             (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
                 .into();
@@ -559,6 +599,7 @@ struct TextElement {
 struct PrepaintState {
     lines: Vec<WrappedLine>,
     line_starts: Vec<usize>,
+    line_offsets: Vec<Pixels>,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
     scroll_x: Pixels,
@@ -696,12 +737,26 @@ impl Element for TextElement {
         // GPUI's `shape_text` panics on newlines. For hard-wrapped editors we
         // shape each character chunk separately and never put a newline into
         // the input value.
-        let lines = if let Some(chunk_chars) = input.wrap_chars {
-            let chars: Vec<char> = display_source.chars().collect();
-            let mut chunks: Vec<String> = chars
-                .chunks(chunk_chars.max(1))
-                .map(|chunk| chunk.iter().collect())
-                .collect();
+        let lines = if input.wrap_chars.is_some() || !input.wrap_breaks.is_empty() {
+            let mut chunks: Vec<String> = if let Some(chunk_chars) = input.wrap_chars {
+                display_source
+                    .chars()
+                    .collect::<Vec<_>>()
+                    .chunks(chunk_chars.max(1))
+                    .map(|chunk| chunk.iter().collect())
+                    .collect()
+            } else {
+                let mut start = 0;
+                let mut chunks = Vec::new();
+                for &end in &input.wrap_breaks {
+                    if end > start && display_source.is_char_boundary(end) {
+                        chunks.push(display_source[start..end].to_string());
+                        start = end;
+                    }
+                }
+                chunks.push(display_source[start..].to_string());
+                chunks
+            };
             if chunks.is_empty() {
                 chunks.push(String::new());
             }
@@ -770,6 +825,19 @@ impl Element for TextElement {
                 start += 1;
             }
         }
+        let line_offsets: Vec<_> = lines
+            .iter()
+            .map(|line| {
+                if input.center_lines {
+                    let end = line
+                        .position_for_index(line.len(), line_height)
+                        .unwrap_or_default();
+                    ((bounds.size.width - end.x) / 2.).max(px(0.))
+                } else {
+                    px(0.)
+                }
+            })
+            .collect();
         let cursor_line = line_starts
             .iter()
             .rposition(|start| *start <= cursor)
@@ -778,7 +846,7 @@ impl Element for TextElement {
         let cursor_pos = lines[cursor_line]
             .position_for_index(cursor_local, line_height)
             .unwrap_or_default()
-            + gpui::point(px(0.), line_height * cursor_line as f32);
+            + gpui::point(line_offsets[cursor_line], line_height * cursor_line as f32);
         let scroll_x = if input.single_line_scroll {
             let right = (bounds.size.width - px(2.)).max(px(1.));
             let mut offset = input.scroll_x;
@@ -805,6 +873,7 @@ impl Element for TextElement {
                 if selected_range.end <= line_start || selected_range.start >= line_end {
                     continue;
                 }
+                let origin = origin + gpui::point(line_offsets[line_index], px(0.));
                 for (start, ch) in line.text.char_indices() {
                     let global = line_start + start;
                     if !selected_range.contains(&global) {
@@ -840,6 +909,7 @@ impl Element for TextElement {
         PrepaintState {
             lines,
             line_starts,
+            line_offsets,
             cursor,
             selection,
             scroll_x,
@@ -868,7 +938,10 @@ impl Element for TextElement {
         for (index, line) in prepaint.lines.iter().enumerate() {
             line.paint(
                 bounds.origin - gpui::point(prepaint.scroll_x, px(0.))
-                    + gpui::point(px(0.), window.line_height() * index as f32),
+                    + gpui::point(
+                        prepaint.line_offsets[index],
+                        window.line_height() * index as f32,
+                    ),
                 window.line_height(),
                 gpui::TextAlign::Left,
                 Some(bounds),
@@ -888,6 +961,7 @@ impl Element for TextElement {
             input.last_line_height = window.line_height();
             input.last_lines = prepaint.lines.clone();
             input.last_line_starts = prepaint.line_starts.clone();
+            input.last_line_offsets = prepaint.line_offsets.clone();
             input.last_bounds = Some(bounds);
             input.scroll_x = prepaint.scroll_x;
         });
@@ -992,4 +1066,18 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("enter", Submit, Some("TextInput")),
         KeyBinding::new("escape", Cancel, Some("TextInput")),
     ]);
+}
+
+#[cfg(test)]
+mod rename_input_tests {
+    use super::utf16_prefix;
+
+    #[test]
+    fn paste_limit_does_not_split_a_surrogate_pair() {
+        let symbol = char::from_u32(0x1f680).unwrap();
+        let text = format!("{}{symbol}tail", "a".repeat(254));
+        assert_eq!(utf16_prefix(&text, 255), "a".repeat(254));
+        assert_eq!(utf16_prefix(&text, 256).encode_utf16().count(), 256);
+        assert_eq!(utf16_prefix(&text, 0), "");
+    }
 }

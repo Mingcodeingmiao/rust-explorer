@@ -2761,6 +2761,28 @@ unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         return LRESULT(0);
     }
+    if msg == WM_MENUCHAR && matches!((w.0 & 0xffff) as u8, b'w' | b'W') {
+        let popup = HMENU(l.0 as *mut _);
+        unsafe {
+            for index in 0..GetMenuItemCount(Some(popup)) {
+                if GetSubMenu(popup, index).is_invalid() {
+                    continue;
+                }
+                let mut caption = [0; 128];
+                let length = GetMenuStringW(popup, index as u32, Some(&mut caption), MF_BYPOSITION);
+                if length <= 0 {
+                    continue;
+                }
+                let label = String::from_utf16_lossy(&caption[..length as usize]).replace('&', "");
+                let label = label.split(['(', '（']).next().unwrap_or_default().trim();
+                if label.eq_ignore_ascii_case("New")
+                    || matches!(label, "新建" | "新規作成" | "새로 만들기" | "新增")
+                {
+                    return LRESULT(((MNC_SELECT << 16) | index as u32) as isize);
+                }
+            }
+        }
+    }
     if [WM_INITMENUPOPUP, WM_DRAWITEM, WM_MEASUREITEM, WM_MENUCHAR].contains(&msg) {
         let handled = MENU.with(|menu| {
             let borrow = menu.borrow();
