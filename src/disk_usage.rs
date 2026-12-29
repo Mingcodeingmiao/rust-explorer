@@ -180,7 +180,7 @@ pub fn calculate_cached(path: &Path, cancel: &Arc<AtomicBool>) -> Option<(Usage,
     if cancel.load(Ordering::Relaxed) {
         usage.complete = false;
     }
-    if usage.complete {
+    if usage.complete && usage.read_errors == 0 {
         usage.expires_at = Some(now + CACHE_TTL);
     }
     let mut cache = cache().lock().unwrap();
@@ -196,6 +196,7 @@ pub struct Usage {
     pub bytes: u64,
     pub files: u64,
     pub skipped: u64,
+    pub read_errors: u64,
     pub complete: bool,
     pub expires_at: Option<Instant>,
 }
@@ -232,6 +233,7 @@ pub fn calculate(path: &Path, cancel: &Arc<AtomicBool>) -> Usage {
             match directory.next() {
                 Some(Ok(entry)) => entry.path(),
                 Some(Err(_)) => {
+                    result.read_errors += 1;
                     result.skipped += 1;
                     continue;
                 }
@@ -244,6 +246,7 @@ pub fn calculate(path: &Path, cancel: &Arc<AtomicBool>) -> Usage {
         let m = match std::fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(_) => {
+                result.read_errors += 1;
                 result.skipped += 1;
                 continue;
             }
@@ -255,7 +258,10 @@ pub fn calculate(path: &Path, cancel: &Arc<AtomicBool>) -> Usage {
         if m.is_dir() {
             match std::fs::read_dir(path) {
                 Ok(items) => directories.push(items),
-                Err(_) => result.skipped += 1,
+                Err(_) => {
+                    result.read_errors += 1;
+                    result.skipped += 1;
+                }
             }
         } else {
             result.bytes = result.bytes.saturating_add(m.len());
@@ -422,6 +428,25 @@ mod tests {
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
+    #[test]
+    fn io_errors_do_not_cache_zero_for_a_missing_directory() {
+        let path = std::env::temp_dir().join(format!("re-usage-missing-{}", std::process::id()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(!path.exists());
+        let (usage, hit) = calculate_cached(&path, &cancel).unwrap();
+        assert!(!hit);
+        assert_eq!(usage.read_errors, 1);
+        assert!(cached_sizes(std::iter::once(path.as_path())).is_empty());
+        std::fs::create_dir(&path).unwrap();
+        let fixture = path.join("fixture");
+        std::fs::write(&fixture, [0; 1024]).unwrap();
+        let (usage, hit) = calculate_cached(&path, &cancel).unwrap();
+        std::fs::remove_file(fixture).unwrap();
+        std::fs::remove_dir(path).unwrap();
+        assert!(!hit);
+        assert_eq!(usage.bytes, 1024);
+    }
+
     #[test]
     fn totals_and_cancellation() {
         let root = std::env::temp_dir().join(format!("rust-explorer-du-{}", std::process::id()));

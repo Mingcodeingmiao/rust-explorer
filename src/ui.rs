@@ -117,7 +117,7 @@ struct Tab {
     id: u64,
     history: History,
     query: String,
-    global: bool,
+
     reveal_targets: Vec<PathBuf>,
     /// Presentation remembered while this tab is inactive.
     view: ViewMode,
@@ -770,8 +770,8 @@ impl Explorer {
             input.single_line_scroll = true;
             input.click_to_end = false;
         });
-        let search = cx
-            .new(|cx| TextInput::new(String::new(), rust_explorer::i18n::text("搜索此文件夹"), cx));
+        let search =
+            cx.new(|cx| TextInput::new(String::new(), rust_explorer::i18n::text("搜索"), cx));
         let dialog_input =
             cx.new(|cx| TextInput::new(String::new(), rust_explorer::i18n::text("名称"), cx));
         let mut subscriptions = vec![];
@@ -1160,7 +1160,6 @@ impl Explorer {
                 id: next_tab_id(),
                 history: History::new(initial),
                 query: String::new(),
-                global: false,
                 reveal_targets: launch.map(|r| r.select).unwrap_or_default(),
                 view,
             }],
@@ -1243,12 +1242,44 @@ impl Explorer {
         }
         let launch_hwnd = native_hwnd(window);
         cx.spawn(async move |view, cx| {
+            let mut shell_registration = None;
+            let mut association_checked = None::<Instant>;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(125))
                     .await;
                 if view
                     .update(cx, |this, cx| {
+                        if association_checked
+                            .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(1))
+                        {
+                            association_checked = Some(Instant::now());
+                            if rust_explorer::shell_bridge::LiveRegistration::enabled() {
+                                if shell_registration.is_none() {
+                                    shell_registration = launch_hwnd.and_then(|hwnd| {
+                                        rust_explorer::shell_bridge::LiveRegistration::new(hwnd)
+                                            .ok()
+                                    });
+                                }
+                            } else {
+                                shell_registration = None;
+                            }
+                        }
+                        if let Some(registration) = &shell_registration {
+                            let dir = this.dir();
+                            registration.navigate(
+                                if navigation::is_virtual(&dir)
+                                    || rust_explorer::network::is_server_root(&dir)
+                                {
+                                    PathBuf::new()
+                                } else {
+                                    dir
+                                },
+                            );
+                            if let Some(request) = registration.take_selection() {
+                                this.accept_launch(request, cx);
+                            }
+                        }
                         if this.update_installing {
                             let progress = this
                                 .update_control
@@ -1521,7 +1552,6 @@ impl Explorer {
                 id: next_tab_id(),
                 history: History::new(request.folder),
                 query: String::new(),
-                global: false,
                 reveal_targets: Vec::new(),
                 view,
             });
@@ -1905,7 +1935,6 @@ impl Explorer {
             path
         };
         let result_path = path.clone();
-        let global = self.tabs[self.active].global || virtual_search;
         let hidden = self.hidden;
         let protected = self.settings.protected;
         let folders_first = self.settings.folders_first;
@@ -1967,7 +1996,7 @@ impl Explorer {
                         ),
                     )
                 } else {
-                    let result = search::query(&query, &path, global, &cancel)?;
+                    let result = search::query(&query, &path, &cancel)?;
                     let shown = result.entries.len();
                     let status = rust_explorer::trf!(
                         "{} · {} 个结果{}",
@@ -2416,7 +2445,6 @@ impl Explorer {
             id: next_tab_id(),
             history: History::new(path),
             query: String::new(),
-            global: false,
             reveal_targets: Vec::new(),
             view,
         });
@@ -2460,7 +2488,6 @@ impl Explorer {
             id: next_tab_id(),
             history: History::new(path.clone()),
             query: String::new(),
-            global: false,
             reveal_targets: Vec::new(),
             view: built_in_view(&path, self.settings.default_folder_view),
         };
@@ -2693,12 +2720,12 @@ impl Explorer {
         if let Some(menu) = menu_dismissal.clone() {
             let fallback = match &request {
                 shell::Request::ThemedMenu { paths, folder, .. }
-                    if self.context_origin == RenameSite::List
-                        && *folder == self.dir()
+                    if *folder == self.dir()
                         && !rust_explorer::shell_folder::is_recycle_bin_path(folder) =>
                 {
-                    Some((folder.clone(), paths.clone()))
+                    Some((folder.clone(), paths.clone(), false))
                 }
+                shell::Request::ComputerMenu { .. } => Some((self.dir(), self.paths(), true)),
                 _ => None,
             };
             cx.spawn(async move |view, cx| {
@@ -2711,16 +2738,26 @@ impl Explorer {
                         .is_some_and(|current| current.is_same(&menu))
                         && menu.abandon_preparation()
                     {
+                        shell::menu_trace(
+                            "menu: preparation timed out; see last completed Shell stage",
+                        );
                         v.system_menu_dismissal = None;
                         v.busy = false;
                         v.error =
                             Some(rust_explorer::i18n::text("系统菜单加载超时，请稍后重试").into());
-                        if let Some((folder, paths)) = fallback
+                        if let Some((folder, paths, computer)) = fallback
                             && v.popup.is_none()
                             && v.dir() == folder
                             && v.paths() == paths
                         {
-                            v.show_app_context_menu();
+                            if computer {
+                                v.show_app_context_menu();
+                                if let Some((kind, _)) = v.popup.as_mut() {
+                                    *kind = "computer-menu".into();
+                                }
+                            } else {
+                                v.show_app_context_menu();
+                            }
                         }
                         cx.notify();
                     }
@@ -3763,7 +3800,6 @@ impl Explorer {
             id: next_tab_id(),
             history: History::new(path),
             query: String::new(),
-            global: false,
             reveal_targets: Vec::new(),
             view,
         });
@@ -4339,28 +4375,18 @@ impl Explorer {
     }
     fn sync_search_placeholder(&self, cx: &mut Context<Self>) {
         let dir = self.dir();
-        let scope = if navigation::is_shell_folder(&dir) {
-            self.shell_names
+        let placeholder = if navigation::is_shell_folder(&dir) {
+            let scope = self
+                .shell_names
                 .get(&dir)
                 .cloned()
-                .unwrap_or_else(|| navigation::location_name(&dir))
-        } else if self.tabs[self.active].global {
-            if navigation::is_app_virtual(&dir) {
-                navigation::location_name(&dir)
-            } else {
-                let root = dir.ancestors().last().unwrap_or(&dir).to_path_buf();
-                self.volumes
-                    .iter()
-                    .find(|volume| volume.path == root)
-                    .map(|volume| volume.label.clone())
-                    .unwrap_or_else(|| navigation::location_name(&root))
-            }
+                .unwrap_or_else(|| navigation::location_name(&dir));
+            rust_explorer::trf!("在{scope}中搜索")
         } else {
-            navigation::location_name(&dir)
+            rust_explorer::i18n::text("搜索").into()
         };
-        self.search.update(cx, |input, cx| {
-            input.set_placeholder(rust_explorer::trf!("在{scope}中搜索"), cx)
-        });
+        self.search
+            .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
     }
     fn change_zoom(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
         let offset = self.list_scroll.logical_scroll_top();
@@ -5081,7 +5107,6 @@ impl Render for Explorer {
                         id: next_tab_id(),
                         history: History::new(v.dir()),
                         query: String::new(),
-                        global: false,
                         reveal_targets: Vec::new(),
                         view: v.view,
                     }),
@@ -5771,28 +5796,6 @@ impl Render for Explorer {
                 .w(ui(104.))
                 .flex_shrink_0()
                 .on_click(cx.listener(|v, _, _, cx| v.start_usage(cx))),
-            )
-            .child(
-                button(
-                    "global",
-                    if self.tabs[self.active].global {
-                        rust_explorer::i18n::text("全盘搜索")
-                    } else {
-                        rust_explorer::i18n::text("文件夹内搜索")
-                    },
-                    t,
-                )
-                .w(ui(120.))
-                .flex_shrink_0()
-                .when(self.toolbar_overflow.contains(&"global"), |d| d.hidden())
-                .on_click(cx.listener(|v, _, _, cx| {
-                    v.tabs[v.active].global = !v.tabs[v.active].global;
-                    v.sync_search_placeholder(cx);
-                    if !v.tabs[v.active].query.is_empty() {
-                        v.reload(cx);
-                    }
-                    cx.notify();
-                })),
             )
             .child(div().flex_1())
             .child(

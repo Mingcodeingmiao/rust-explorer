@@ -298,7 +298,43 @@ pub fn helper() -> Result<()> {
         };
         return Err(error);
     }
+    record_successful_install(directory, &filename);
     Ok(())
+}
+
+fn record_successful_install(directory: &Path, filename: &OsStr) {
+    const SUCCESS: &str = "verified-update-target";
+    let target = wide(filename)
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    if fs::write(directory.join(SUCCESS), &target).is_err() {
+        return;
+    }
+    let Some(parent) = directory.parent() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == directory
+            || !entry.file_name().to_string_lossy().starts_with(PREFIX)
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            || fs::symlink_metadata(&path).is_ok_and(|metadata| {
+                use std::os::windows::fs::MetadataExt;
+                metadata.file_attributes() & 0x400 != 0
+            })
+            || fs::read(path.join(SUCCESS)).ok().as_deref() != Some(&target)
+        {
+            continue;
+        }
+        if fs::remove_file(path.join(BACKUP)).is_ok() {
+            let _ = fs::remove_file(path.join(SUCCESS));
+            let _ = fs::remove_dir(&path);
+        }
+    }
 }
 
 #[cfg(test)]

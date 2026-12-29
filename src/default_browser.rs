@@ -526,6 +526,26 @@ fn command_executable(command: &str) -> Option<&str> {
         .split_once('"')
         .map(|(path, _)| path)
 }
+
+pub(crate) fn owns_directory_association() -> bool {
+    let Ok(root) = registry_root() else {
+        return false;
+    };
+    let registry = RegistryStore { root };
+    if registry.read("Directory\\shell").ok().flatten() != Some(Raw::string(VERB)) {
+        return false;
+    }
+    let Ok(executable) = std::env::current_exe() else {
+        return false;
+    };
+    registry
+        .read(&format!("Directory\\shell\\{VERB}\\command"))
+        .ok()
+        .flatten()
+        .and_then(|value| value.text())
+        .and_then(|command| command_executable(&command).map(PathBuf::from))
+        .is_some_and(|owner| owner == executable)
+}
 /// Enable folder associations after both backups and the recovery copy are ready.
 pub fn enable() -> Result<()> {
     let (dir, _lock) = lock()?;

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <vector>
 #include <iostream>
 #include <objbase.h>
 #include <exdisp.h>
@@ -24,6 +25,7 @@ class OpenInFolder final : public IWebBrowserApp, public IServiceProvider, publi
 	PIDLIST_ABSOLUTE m_folderPidl = NULL;
 	long m_pendingCookie = 0;
 	long m_shellWindowCookie = 0;
+	long m_desktopWindowCookie = 0;
 	bool m_isPendingRegistered = false;
 	bool m_isRegistered = false;
 
@@ -31,6 +33,8 @@ class OpenInFolder final : public IWebBrowserApp, public IServiceProvider, publi
 	HRESULT GetSelectedItem(PCUITEMID_CHILD pidlItem, PIDLIST_ABSOLUTE* pidlAbsolute);
 
 	std::wstring m_selectedItem;
+	std::vector<std::wstring> m_pendingSelections;
+	bool m_persistent = false;
 
 public:
 	explicit OpenInFolder(const std::wstring& folder);
@@ -120,4 +124,10 @@ public:
 	void RevokeShellWindow();
 	std::wstring GetResult();
 	bool Ready() const { return m_isRegistered; }
+	void SetPersistent() { m_persistent = true; }
+	std::vector<std::wstring> TakeSelections() {
+		std::vector<std::wstring> selections;
+		selections.swap(m_pendingSelections);
+		return selections;
+	}
 };

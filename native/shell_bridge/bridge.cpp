@@ -31,6 +31,49 @@ struct Session {
     }
 };
 
+// The caller runs this on a dedicated STA. The HWND belongs to the UI thread.
+using CurrentFolder = const wchar_t* (*)(void*);
+extern "C" void re_shell_live(HWND hwnd, CurrentFolder current, Delivery delivery,
+                              void* context) noexcept {
+    if (FAILED(OleInitialize(nullptr))) return;
+    Session session;
+    session.ole = true;
+    try {
+        std::wstring folder;
+        ULONGLONG retryAfter = 0;
+        while (IsWindow(hwnd)) {
+            const auto path = current(context);
+            if (!path) break;
+            if (folder != path || (session.bridge && !session.bridge->Ready()
+                                  && GetTickCount64() >= retryAfter)) {
+                if (session.bridge) {
+                    session.bridge->RevokeShellWindow();
+                    session.bridge->Release();
+                    session.bridge = nullptr;
+                }
+                folder = path;
+                if (!folder.empty()) {
+                    session.bridge = new OpenInFolder(folder);
+                    session.bridge->SetPersistent();
+                    session.bridge->SetWindow(hwnd);
+                    session.bridge->OnCreate();
+                    retryAfter = GetTickCount64() + 5000;
+                }
+            }
+            MSG message{};
+            while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            if (session.bridge) {
+                for (const auto& selected : session.bridge->TakeSelections())
+                    delivery(selected.c_str(), 2, context);
+            }
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
+        }
+    } catch (...) {}
+}
+
 // kind: 0 registered, 1 directory fallback, 2 selected item. Never unwind across FFI.
 extern "C" int re_shell_bridge(const wchar_t* folder, Delivery delivery, void* context,
                               unsigned int initial_ms, unsigned int lifetime_ms) noexcept {

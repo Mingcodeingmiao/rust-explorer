@@ -2445,7 +2445,7 @@ impl Explorer {
             tab: tab.id,
             folder: self.dir(),
             query: tab.query.clone(),
-            global: tab.global && !tab.query.trim().is_empty(),
+            global: !tab.query.trim().is_empty(),
         }
     }
     pub(super) fn start_usage(&mut self, cx: &mut Context<Self>) {
@@ -4657,6 +4657,12 @@ impl Explorer {
                     MenuItem::new("system-menu", rust_explorer::i18n::text("显示完整系统菜单"))
                         .enable(!navigation::is_shell_folder(&self.dir())),
                 ];
+                if self.terminal_selection().is_some() {
+                    items.insert(
+                        4,
+                        MenuItem::new("file-terminal", rust_explorer::i18n::text("在终端中打开")),
+                    );
+                }
                 if !folder {
                     items.retain(|item| {
                         !matches!(
@@ -4744,6 +4750,11 @@ impl Explorer {
                     rust_explorer::i18n::text("新建                         ›"),
                 )
                 .enable(self.can_create_folder()),
+                MenuItem::new(
+                    "background-terminal",
+                    rust_explorer::i18n::text("在终端中打开"),
+                )
+                .enable(!navigation::is_virtual(&self.dir())),
                 MenuItem::new(
                     "submenu:access-menu",
                     rust_explorer::i18n::text("授予访问权限                 ›"),
@@ -5026,10 +5037,6 @@ impl Explorer {
                                 rust_explorer::i18n::text("统计大小")
                             },
                         ),
-                        "global" => {
-                            MenuItem::new("global", rust_explorer::i18n::text("在全盘搜索"))
-                                .check(self.tabs[self.active].global)
-                        }
                         _ => continue,
                     };
                     items.push(item);
@@ -5657,10 +5664,30 @@ impl Explorer {
         cx.notify();
     }
     pub(super) fn open_current_console(&mut self, console: shell::Console, cx: &mut Context<Self>) {
-        if navigation::is_virtual(&self.dir()) {
+        self.open_console_at(self.dir(), console, cx);
+    }
+
+    fn terminal_selection(&self) -> Option<PathBuf> {
+        if self.selected.len() != 1 {
+            return None;
+        }
+        self.selected
+            .iter()
+            .next()
+            .and_then(|index| self.entries.get(*index))
+            .filter(|entry| entry.directory && !navigation::is_virtual(&entry.path))
+            .map(|entry| entry.path.clone())
+    }
+
+    fn open_console_at(
+        &mut self,
+        folder: PathBuf,
+        console: shell::Console,
+        cx: &mut Context<Self>,
+    ) {
+        if navigation::is_virtual(&folder) {
             return;
         }
-        let folder = self.dir();
         let task = cx
             .background_executor()
             .spawn(async move { shell::open_console(&folder, console) });
@@ -5755,7 +5782,6 @@ impl Explorer {
                         view: built_in_view(&path, self.settings.default_folder_view),
                         history: History::new(path),
                         query: String::new(),
-                        global: false,
                         reveal_targets: Vec::new(),
                     };
                     let _ = open_explorer(Some(tab), cx);
@@ -5958,13 +5984,6 @@ impl Explorer {
                 cx,
             ),
             "usage" => self.start_usage(cx),
-            "global" => {
-                self.tabs[self.active].global = !self.tabs[self.active].global;
-                self.sync_search_placeholder(cx);
-                if !self.tabs[self.active].query.is_empty() {
-                    self.reload(cx);
-                }
-            }
             "file-explorer" => {
                 for path in self.paths() {
                     self.run_shell(shell::Request::Open { path }, cx);
@@ -5977,7 +5996,6 @@ impl Explorer {
                         view: built_in_view(&path, self.settings.default_folder_view),
                         history: History::new(path.clone()),
                         query: String::new(),
-                        global: false,
                         reveal_targets: Vec::new(),
                     });
                     self.switch_tab(self.tabs.len() - 1, cx);
@@ -5997,7 +6015,6 @@ impl Explorer {
                         view: built_in_view(&path, self.settings.default_folder_view),
                         history: History::new(path),
                         query: String::new(),
-                        global: false,
                         reveal_targets: Vec::new(),
                     };
                     let _ = open_explorer(Some(tab), cx);
@@ -6022,6 +6039,12 @@ impl Explorer {
                 }
             }
             "open-powershell" => self.open_current_console(shell::Console::PowerShell, cx),
+            "background-terminal" => self.open_current_console(shell::Console::Terminal, cx),
+            "file-terminal" => {
+                if let Some(folder) = self.terminal_selection() {
+                    self.open_console_at(folder, shell::Console::Terminal, cx);
+                }
+            }
             "system-menu" => self.system_menu(cx),
             "empty-recycle-bin" if !self.busy => {
                 self.run_shell(shell::Request::EmptyRecycleBin, cx);
@@ -6085,7 +6108,6 @@ impl Explorer {
                         view: built_in_view(&path, self.settings.default_folder_view),
                         history: History::new(path),
                         query: String::new(),
-                        global: false,
                         reveal_targets: Vec::new(),
                     });
                     self.switch_tab(self.tabs.len() - 1, cx);
@@ -6099,7 +6121,6 @@ impl Explorer {
                             view: built_in_view(&path, self.settings.default_folder_view),
                             history: History::new(path),
                             query: String::new(),
-                            global: false,
                             reveal_targets: Vec::new(),
                         }),
                         cx,
@@ -6303,7 +6324,6 @@ impl Explorer {
                     view: built_in_view(&self.dir(), self.settings.default_folder_view),
                     history: History::new(self.dir()),
                     query: String::new(),
-                    global: false,
                     reveal_targets: Vec::new(),
                 };
                 let _ = open_explorer(Some(tab), cx);
