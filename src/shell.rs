@@ -874,7 +874,17 @@ pub fn prewarm_in_process_menu() {
                 for (paths, folder) in warmups {
                     let result = on_menu_sta(move || {
                         context_menu_options(
-                            &paths, &folder, 0, 0, None, false, false, true, None, false, None,
+                            &paths,
+                            &folder,
+                            0,
+                            0,
+                            None,
+                            false,
+                            false,
+                            MenuMode::Prewarm,
+                            None,
+                            false,
+                            None,
                         )
                     });
                     menu_trace(format!(
@@ -1187,7 +1197,7 @@ fn execute_menu_on_sta(request: Request) -> Result<String> {
             Some(dark),
             false,
             false,
-            false,
+            MenuMode::Interactive,
             Some(native_menu::Options {
                 view,
                 sort,
@@ -1217,7 +1227,7 @@ fn execute_menu_on_sta(request: Request) -> Result<String> {
             Some(dark),
             true,
             expanded,
-            false,
+            MenuMode::Interactive,
             None,
             false,
             owner_hwnd(owner),
@@ -1235,7 +1245,7 @@ fn execute_menu_on_sta(request: Request) -> Result<String> {
             None,
             computer,
             false,
-            true,
+            MenuMode::Inspect,
             host_commands.then(|| native_menu::Options {
                 view: 5,
                 sort: "name".into(),
@@ -1264,7 +1274,7 @@ fn execute_menu_on_sta(request: Request) -> Result<String> {
             Some(crate::theme::Theme::system().dark),
             false,
             false,
-            false,
+            MenuMode::Interactive,
             None,
             false,
             None,
@@ -2044,7 +2054,7 @@ pub fn dispatch(request: Request) -> Result<()> {
                 Some(dark),
                 false,
                 false,
-                false,
+                MenuMode::Interactive,
                 Some(native_menu::Options {
                     view,
                     sort,
@@ -2078,7 +2088,7 @@ pub fn dispatch(request: Request) -> Result<()> {
                 Some(dark),
                 true,
                 expanded,
-                false,
+                MenuMode::Interactive,
                 None,
                 false,
                 owner_hwnd(owner),
@@ -2105,7 +2115,17 @@ pub fn dispatch(request: Request) -> Result<()> {
                 });
             });
             let result = context_menu_options(
-                &paths, &folder, 0, 0, None, computer, false, false, None, false, None,
+                &paths,
+                &folder,
+                0,
+                0,
+                None,
+                computer,
+                false,
+                MenuMode::Interactive,
+                None,
+                false,
+                None,
             );
             REGISTERED_SELECTION.with(|pending| pending.borrow_mut().take());
             result.map(|_| ())
@@ -2129,7 +2149,7 @@ pub fn dispatch(request: Request) -> Result<()> {
                 None,
                 computer,
                 false,
-                true,
+                MenuMode::Inspect,
                 host_commands.then(|| native_menu::Options {
                     view: 5,
                     sort: "name".into(),
@@ -3429,7 +3449,7 @@ fn context_menu(paths: &[PathBuf], folder: &Path, x: i32, y: i32) -> Result<()> 
         Some(crate::theme::Theme::system().dark),
         false,
         false,
-        false,
+        MenuMode::Interactive,
         None,
         false,
         None,
@@ -3453,11 +3473,31 @@ pub fn active_window_owner() -> u64 {
 pub enum Console {
     PowerShell,
     CommandPrompt,
+    Terminal,
 }
 
 pub fn open_console(folder: &Path, console: Console) -> Result<()> {
     use std::os::windows::{ffi::OsStringExt, process::CommandExt};
     use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
+    let console = match console {
+        Console::Terminal => {
+            if let Some(local_data) = std::env::var_os("LOCALAPPDATA") {
+                let terminal = PathBuf::from(local_data).join(r"Microsoft\WindowsApps\wt.exe");
+                // Pass the directory through the process working directory.
+                // Windows Terminal interprets semicolons in its command line.
+                if std::process::Command::new(terminal)
+                    .args(["-d", "."])
+                    .current_dir(folder)
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+            Console::PowerShell
+        }
+        console => console,
+    };
     let mut directory = [0; 260];
     let length = unsafe {
         windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut directory))
@@ -3467,7 +3507,9 @@ pub fn open_console(folder: &Path, console: Console) -> Result<()> {
         "Cannot locate System32"
     );
     let (program, startup_arg) = match console {
-        Console::PowerShell => (r"WindowsPowerShell\v1.0\powershell.exe", "-NoLogo"),
+        Console::PowerShell | Console::Terminal => {
+            (r"WindowsPowerShell\v1.0\powershell.exe", "-NoLogo")
+        }
         Console::CommandPrompt => ("cmd.exe", "/d"),
     };
     let executable =
@@ -3648,6 +3690,13 @@ fn invoke_start_pin(path: &Path, verb: &str, owner: HWND) -> Result<()> {
     Ok(())
 }
 #[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuMode {
+    Interactive,
+    Inspect,
+    Prewarm,
+}
+
 fn context_menu_options(
     paths: &[PathBuf],
     folder: &Path,
@@ -3656,11 +3705,12 @@ fn context_menu_options(
     dark: Option<bool>,
     computer: bool,
     expanded: bool,
-    inspect: bool,
+    mode: MenuMode,
     mut options: Option<native_menu::Options>,
     quick_access_pinned: bool,
     app_owner: Option<HWND>,
 ) -> Result<String> {
+    let inspect = mode == MenuMode::Inspect;
     let _activation_scope = MenuActivationScope::enter()?;
     let mut output = String::new();
     macro_rules! emit {
@@ -3697,7 +3747,7 @@ fn context_menu_options(
             WS_EX_TOOLWINDOW,
             class,
             w!("Rust Explorer"),
-            if inspect || app_owner.is_some() {
+            if mode != MenuMode::Interactive || app_owner.is_some() {
                 WS_POPUP
             } else {
                 WS_POPUP | WS_VISIBLE
@@ -3766,7 +3816,7 @@ fn context_menu_options(
                 .collect();
             parent.GetUIObjectOf(hwnd, &children, None)?
         };
-        menu_trace("menu: IContextMenu ready");
+        menu_trace("menu: QueryContextMenu starting");
         let popup = Popup(CreatePopupMenu()?);
         menu.QueryContextMenu(
             popup.0,
@@ -3780,6 +3830,11 @@ fn context_menu_options(
             "menu: QueryContextMenu done, {} items",
             GetMenuItemCount(Some(popup.0))
         ));
+        // QueryContextMenu loads the handlers. Recursively opening submenus here
+        // starts unrelated Shell work (e.g. cloud and network discovery) at startup.
+        if mode == MenuMode::Prewarm {
+            return Ok(output);
+        }
         MENU.with(|v| *v.borrow_mut() = Some(menu.clone()));
         let mut verbs = VerbCache::new(&menu);
         if let Some(options) = &mut options {

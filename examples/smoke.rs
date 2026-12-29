@@ -74,11 +74,8 @@ fn main() -> Result<()> {
     let (items, _) = fs::read_directory(&run, &cancel)?;
     assert_eq!(items.len(), 4);
     let everything = if search::available() {
-        let result = search::sdk_query(&search::scoped_query(
-            "ext:toml",
-            &PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-            false,
-        ))?;
+        let result =
+            search::sdk_query(&format!("path:\"{}\" ext:toml", env!("CARGO_MANIFEST_DIR")))?;
         assert!(result.entries.iter().any(|e| e.name == "Cargo.toml"));
         format!("{} results", result.total)
     } else {

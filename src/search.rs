@@ -33,13 +33,6 @@ pub fn available() -> bool {
     sdk_path().is_some()
         && unsafe { FindWindowW(w!("EVERYTHING_TASKBAR_NOTIFICATION"), None) }.is_ok()
 }
-pub fn scoped_query(query: &str, folder: &Path, global: bool) -> String {
-    if global {
-        query.into()
-    } else {
-        format!("path:\"{}\" {}", folder.display(), query)
-    }
-}
 pub fn installed_path() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     for root in [
@@ -99,16 +92,11 @@ pub fn ensure_running(cancel: &Arc<AtomicBool>) -> Result<bool> {
     Ok(false)
 }
 
-pub fn query(
-    query: &str,
-    folder: &Path,
-    global: bool,
-    cancel: &Arc<AtomicBool>,
-) -> Result<SearchResult> {
+pub fn query(query: &str, folder: &Path, cancel: &Arc<AtomicBool>) -> Result<SearchResult> {
     if !supports_everything(folder) {
         return recursive_names(query, folder, cancel);
     }
-    match indexed_query(query, folder, global, cancel) {
+    match indexed_query(query, cancel) {
         Ok(result) => Ok(result),
         Err(_) if !cancel.load(Ordering::Relaxed) => recursive_names(query, folder, cancel),
         Err(error) => Err(error),
@@ -116,18 +104,13 @@ pub fn query(
 }
 
 // A stuck SDK query must not retain a UI task or a forever-blocked worker.
-fn indexed_query(
-    query: &str,
-    folder: &Path,
-    global: bool,
-    cancel: &Arc<AtomicBool>,
-) -> Result<SearchResult> {
+fn indexed_query(query: &str, cancel: &Arc<AtomicBool>) -> Result<SearchResult> {
     if !ensure_running(cancel)? {
-        return fallback(query, folder, cancel);
+        bail!("Everything is unavailable");
     }
     let mut command = Command::new(std::env::current_exe()?);
     command
-        .args(["--everything-query", &scoped_query(query, folder, global)])
+        .args(["--everything-query", query])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
@@ -447,18 +430,6 @@ impl Drop for ReplyWindow {
     }
 }
 
-// Honest fallback: current folder only; no recursive traversal of an unindexed disk.
-fn fallback(query: &str, folder: &Path, cancel: &Arc<AtomicBool>) -> Result<SearchResult> {
-    let (mut entries, _) = crate::fs::read_directory(folder, cancel)?;
-    let needle = query.to_lowercase();
-    entries.retain(|e| e.name.to_lowercase().contains(&needle));
-    let total = entries.len() as u32;
-    Ok(SearchResult {
-        entries,
-        total,
-        engine: "当前文件夹名称筛选（Everything 不可用）".into(),
-    })
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,13 +460,5 @@ mod tests {
             assert!(!supports_everything(Path::new("Z:\\")));
         }
         std::fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn scope_preserves_everything_syntax() {
-        assert_eq!(
-            scoped_query("ext:pdf", Path::new("D:\\My Files"), false),
-            "path:\"D:\\My Files\" ext:pdf"
-        );
-        assert_eq!(scoped_query("ext:pdf", Path::new("D:\\x"), true), "ext:pdf");
     }
 }

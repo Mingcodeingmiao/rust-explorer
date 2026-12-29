@@ -705,23 +705,34 @@ impl Element for TextElement {
             if chunks.is_empty() {
                 chunks.push(String::new());
             }
+            let mut chunk_start = 0;
             chunks
                 .into_iter()
                 .map(|chunk| {
-                    let chunk_run = TextRun {
-                        len: chunk.len(),
-                        font: style.font(),
-                        color: text_color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
+                    let chunk_end = chunk_start + chunk.len();
+                    let mut run_start = 0;
+                    // Slice the styled runs by UTF-8 byte range so wrapping
+                    // preserves selection colors and IME underlines.
+                    let chunk_runs: Vec<_> = runs
+                        .iter()
+                        .filter_map(|run| {
+                            let run_end = run_start + run.len;
+                            let start = chunk_start.max(run_start);
+                            let end = chunk_end.min(run_end);
+                            run_start = run_end;
+                            (start < end).then(|| TextRun {
+                                len: end - start,
+                                ..run.clone()
+                            })
+                        })
+                        .collect();
+                    chunk_start = chunk_end;
                     window
                         .text_system()
                         .shape_text(
                             SharedString::from(chunk),
                             font_size,
-                            &[chunk_run],
+                            &chunk_runs,
                             None,
                             None,
                         )

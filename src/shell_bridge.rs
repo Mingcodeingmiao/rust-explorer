@@ -8,6 +8,12 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn re_shell_live(
+        hwnd: isize,
+        current: extern "C" fn(*mut c_void) -> *const u16,
+        delivery: extern "C" fn(*const u16, i32, *mut c_void) -> i32,
+        context: *mut c_void,
+    );
     fn re_shell_bridge(
         folder: *const u16,
         delivery: extern "C" fn(*const u16, i32, *mut c_void) -> i32,
@@ -15,6 +21,105 @@ unsafe extern "C" {
         initial_ms: u32,
         lifetime_ms: u32,
     ) -> i32;
+}
+
+/// Holds one Shell registration for the active folder of a live window.
+pub struct LiveRegistration {
+    folder: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
+    selections: std::sync::mpsc::Receiver<LaunchRequest>,
+}
+
+struct LiveWorker {
+    folder: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
+    buffer: Vec<u16>,
+    selections: std::sync::mpsc::Sender<PathBuf>,
+}
+
+extern "C" fn current_folder(context: *mut c_void) -> *const u16 {
+    let worker = unsafe { &mut *context.cast::<LiveWorker>() };
+    let Ok(folder) = worker.folder.lock() else {
+        return std::ptr::null();
+    };
+    let Some(folder) = folder.as_ref() else {
+        return std::ptr::null();
+    };
+    worker.buffer.clear();
+    worker
+        .buffer
+        .extend(folder.as_os_str().encode_wide().chain(Some(0)));
+    worker.buffer.as_ptr()
+}
+
+extern "C" fn deliver_selection(path: *const u16, _: i32, context: *mut c_void) -> i32 {
+    let worker = unsafe { &mut *context.cast::<LiveWorker>() };
+    let path = windows::core::PCWSTR(path);
+    let path = unsafe { path.as_wide() };
+    i32::from(
+        worker
+            .selections
+            .send(PathBuf::from(OsString::from_wide(path)))
+            .is_ok(),
+    )
+}
+
+impl LiveRegistration {
+    pub fn enabled() -> bool {
+        crate::default_browser::owns_directory_association()
+    }
+
+    pub fn new(hwnd: isize) -> std::io::Result<Self> {
+        let folder = std::sync::Arc::new(std::sync::Mutex::new(Some(PathBuf::new())));
+        let (sender, paths) = std::sync::mpsc::channel::<PathBuf>();
+        let (resolved, selections) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("shell-selection-resolver".into())
+            .spawn(move || {
+                for path in paths {
+                    match launch_request::shell_target(&path, true) {
+                        Ok(request) => {
+                            if resolved.send(request).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => eprintln!("Shell selection: {error:#}"),
+                    }
+                }
+            })?;
+        let mut worker = LiveWorker {
+            folder: folder.clone(),
+            buffer: Vec::new(),
+            selections: sender,
+        };
+        std::thread::Builder::new()
+            .name("shell-window-sta".into())
+            .spawn(move || unsafe {
+                re_shell_live(
+                    hwnd,
+                    current_folder,
+                    deliver_selection,
+                    (&mut worker as *mut LiveWorker).cast(),
+                );
+            })?;
+        Ok(Self { folder, selections })
+    }
+
+    pub fn navigate(&self, folder: PathBuf) {
+        if let Ok(mut current) = self.folder.lock() {
+            *current = Some(folder);
+        }
+    }
+
+    pub fn take_selection(&self) -> Option<LaunchRequest> {
+        self.selections.try_recv().ok()
+    }
+}
+
+impl Drop for LiveRegistration {
+    fn drop(&mut self) {
+        if let Ok(mut folder) = self.folder.lock() {
+            *folder = None;
+        }
+    }
 }
 
 struct Delivery {
@@ -102,15 +207,7 @@ extern "C" fn receive(path: *const u16, kind: i32, context: *mut c_void) -> i32 
         }
         ensure!(length < 32768, "Shell callback path is too long");
         let target = unsafe { OsString::from_wide(std::slice::from_raw_parts(path, length)) };
-        let request = launch_request::parse(&[
-            OsString::from(if kind == 2 {
-                "--select"
-            } else {
-                "--open-folder"
-            }),
-            target,
-        ])?
-        .context("Invalid Shell target")?;
+        let request = launch_request::shell_target(Path::new(&target), kind == 2)?;
         let delivery = unsafe { &mut *(context as *mut Delivery) };
         dispatch(&delivery.executable, &request)?;
         delivery.delivered = true;

@@ -203,7 +203,7 @@ HRESULT STDMETHODCALLTYPE OpenInFolder::get_Busy(VARIANT_BOOL* pBool)
 
 HRESULT STDMETHODCALLTYPE OpenInFolder::Quit()
 {
-	PostMessage(m_hwnd, WM_CLOSE, 0, 0);
+	if (!m_persistent) PostMessage(m_hwnd, WM_CLOSE, 0, 0);
 	return S_OK;
 }
 
@@ -442,8 +442,10 @@ void OpenInFolder::OnCreate()
 		nullptr)))
 		return;
 
-	if (!SUCCEEDED(NotifyShellOfNavigation(m_folderPidl)))
-		return;
+	// Register can succeed even when the Shell rejects the location. Do not
+	// advertise readiness or leave a partial registration in that case.
+	if (FAILED(NotifyShellOfNavigation(m_folderPidl)))
+		RevokeShellWindow();
 }
 
 LRESULT CALLBACK OpenInFolder::WindowProcedure(HWND hwnd, UINT Msg, WPARAM wParam, LPARAM lParam)
@@ -475,12 +477,29 @@ HRESULT OpenInFolder::NotifyShellOfNavigation(PCIDLIST_ABSOLUTE pidl)
     RETURN_HR_IF_NULL(E_OUTOFMEMORY, pidlVariant.bstrVal);
 
 	LocalVariant empty;
-	RETURN_IF_FAILED(m_shellWindows->RegisterPending(GetCurrentThreadId(), &pidlVariant, &empty, SWC_BROWSER, &m_pendingCookie));
-	m_isPendingRegistered = true;
+	if (!m_persistent) {
+		RETURN_IF_FAILED(m_shellWindows->RegisterPending(GetCurrentThreadId(), &pidlVariant, &empty, SWC_BROWSER, &m_pendingCookie));
+		m_isPendingRegistered = true;
+	}
 	RETURN_IF_FAILED(m_shellWindows->Register(static_cast<IDispatch*>(this), HandleToLong(m_hwnd), SWC_BROWSER, &m_shellWindowCookie));
 	m_isRegistered = true;
 
 	RETURN_IF_FAILED(m_shellWindows->OnNavigate(m_shellWindowCookie, &pidlVariant));
+
+	// Callers which parse the folder through the desktop IShellFolder can
+	// look it up with a binary PIDL. Keep the path registration for callers
+	// whose Shell window lookup uses the file system spelling.
+	LocalVariant desktopLocation;
+	if (SUCCEEDED(InitVariantFromBuffer(pidl, ILGetSize(pidl), &desktopLocation)) &&
+		SUCCEEDED(m_shellWindows->Register(static_cast<IDispatch*>(this), HandleToLong(m_hwnd),
+			SWC_BROWSER, &m_desktopWindowCookie)))
+	{
+		if (FAILED(m_shellWindows->OnNavigate(m_desktopWindowCookie, &desktopLocation)))
+		{
+			m_shellWindows->Revoke(m_desktopWindowCookie);
+			m_desktopWindowCookie = 0;
+		}
+	}
 
 	return S_OK;
 }
@@ -493,8 +512,13 @@ void OpenInFolder::OnItemSelected(PIDLIST_ABSOLUTE pidl)
 		PWSTR pszPath = NULL;
 		if (SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &pszPath)))
 		{
-			m_selectedItem = pszPath;
-			PostMessage(m_hwnd, WM_CLOSE, 0, 0);
+			if (m_persistent) {
+				if (m_pendingSelections.empty() || m_pendingSelections.back() != pszPath)
+					m_pendingSelections.emplace_back(pszPath);
+			} else {
+				m_selectedItem = pszPath;
+				PostMessage(m_hwnd, WM_CLOSE, 0, 0);
+			}
 			CoTaskMemFree(pszPath);
 		}
 
@@ -511,6 +535,12 @@ void OpenInFolder::RevokeShellWindow()
 {
 	if (!m_shellWindows)
 		return;
+
+	if (m_desktopWindowCookie)
+	{
+		m_shellWindows->Revoke(m_desktopWindowCookie);
+		m_desktopWindowCookie = 0;
+	}
 
 	if (m_isRegistered)
 	{

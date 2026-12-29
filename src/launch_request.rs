@@ -53,12 +53,41 @@ pub fn parse(args: &[OsString]) -> Result<Option<LaunchRequest>> {
     } else {
         return Ok(None);
     };
-    ensure!(!targets.is_empty(), "缺少要打开或定位的项目路径");
+    resolve_targets(
+        targets.iter().map(|target| {
+            let path = Path::new(target);
+            target
+                .to_str()
+                .map_or(path, |text| Path::new(text.trim_matches('"')))
+        }),
+        reveal,
+    )
+    .map(Some)
+}
+
+pub(crate) fn shell_target(path: &Path, reveal: bool) -> Result<LaunchRequest> {
+    resolve_targets(std::iter::once(path), reveal)
+}
+
+fn resolve_targets<'a>(
+    targets: impl IntoIterator<Item = &'a Path>,
+    reveal: bool,
+) -> Result<LaunchRequest> {
     let mut selected = vec![];
     let mut folder = None;
     for target in targets {
-        let text = target.to_string_lossy();
-        let path = canonical(Path::new(text.trim_matches('"')))?;
+        let path = if reveal || target.is_file() {
+            // Resolve the containing folder, but keep a link as the selected item.
+            let target = std::path::absolute(target)?;
+            let parent = target.parent().context("Cannot reveal a filesystem root")?;
+            let name = target.file_name().context("Missing selection name")?;
+            let path = canonical(parent)?.join(name);
+            std::fs::symlink_metadata(&path)
+                .with_context(|| format!("Cannot locate {}", path.display()))?;
+            path
+        } else {
+            canonical(target)?
+        };
         let parent = if reveal || path.is_file() {
             selected.push(path.clone());
             path.parent().context("无法定位根目录本身")?.to_path_buf()
@@ -72,10 +101,10 @@ pub fn parse(args: &[OsString]) -> Result<Option<LaunchRequest>> {
         );
         folder = Some(parent);
     }
-    Ok(Some(LaunchRequest {
-        folder: folder.unwrap(),
+    Ok(LaunchRequest {
+        folder: folder.context("Missing folder or selection target")?,
         select: selected,
-    }))
+    })
 }
 pub fn current() -> Result<Option<LaunchRequest>> {
     parse(&std::env::args_os().skip(1).collect::<Vec<_>>())
@@ -160,6 +189,28 @@ mod tests {
             Some(2)
         );
     }
+    #[cfg(windows)]
+    #[test]
+    fn reveal_preserves_directory_junction_name() {
+        let root = std::env::temp_dir().join(format!("re-reveal-junction-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let destination = root.join("actual");
+        let link = root.join("alias");
+        std::fs::create_dir(&destination).unwrap();
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&destination)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let request = shell_target(&link, true).unwrap();
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir(&destination).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!(request.select, [request.folder.join("alias")]);
+    }
+
     #[test]
     fn reveal_supports_explorer_syntax_unicode_commas_and_multiple_targets() {
         let dir = std::env::temp_dir().join(format!("re-reveal-{}", std::process::id()));
@@ -185,6 +236,18 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(request.select.len(), 2);
+        assert_eq!(
+            shell_target(&a, true).unwrap(),
+            parse(&["--select".into(), a.clone().into_os_string()])
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(
+            shell_target(&dir, false).unwrap(),
+            parse(&["--open-folder".into(), dir.clone().into_os_string()])
+                .unwrap()
+                .unwrap()
+        );
         let request = parse(&["--open-folder".into(), a.clone().into_os_string()])
             .unwrap()
             .unwrap();

@@ -641,7 +641,6 @@ pub fn toolbar_overflow(width: f32, statistics: bool) -> Vec<&'static str> {
         ("copy", 48.),
         ("cut", 48.),
         ("usage", 112.),
-        ("global", 128.),
         ("new-folder", 94.),
     ] {
         if needed <= width {
