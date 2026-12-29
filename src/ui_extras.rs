@@ -530,6 +530,13 @@ pub(super) fn compare_entries(
 fn is_image_entry(entry: &Entry) -> bool {
     !entry.directory && matches!(rust_explorer::preview::kind(&entry.path), Kind::Image)
 }
+fn default_sort_descending(column: Sort) -> bool {
+    matches!(
+        column,
+        Sort::Size | Sort::Modified | Sort::Created | Sort::Deleted
+    )
+}
+
 fn column_sort(id: &str) -> Sort {
     match id {
         "location" => Sort::Location,
@@ -2944,6 +2951,17 @@ impl Explorer {
                             });
                         }),
                     )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |v, event: &MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            w.focus(&v.focus);
+                            v.submenu = None;
+                            v.nested_submenu = None;
+                            v.popup = Some((format!("tab-menu:{tab_id}"), event.position));
+                            cx.notify();
+                        }),
+                    )
                     .capture_any_mouse_up(cx.listener(move |v, event: &MouseUpEvent, _, cx| {
                         if event.button == MouseButton::Left
                             && v.tab_press.as_ref().is_some_and(|press| press.id == tab_id)
@@ -3227,7 +3245,7 @@ impl Explorer {
                             if v.sort == column {
                                 !v.descending
                             } else {
-                                column == Sort::Size && v.usage_enabled
+                                default_sort_descending(column)
                             },
                             cx,
                         );
@@ -3355,72 +3373,24 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.inline_rename.as_ref() == Some(&e.path) {
-            let value = self.dialog_input.read(cx).value();
-            self.dialog_input.update(cx, |input, _| {
-                input.compact = true;
-                input.wrap_chars = Some(super::DRIVE_LABEL_LINE_CHARS);
-                input.wrap_width = None;
-                input.single_line_scroll = false;
-            });
-            let measure = |text: &str| {
-                let run = TextRun {
-                    len: text.len(),
-                    font: font("Microsoft YaHei UI"),
-                    color: rgb(self.theme.text).into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                f32::from(
-                    window
-                        .text_system()
-                        .shape_line(
-                            SharedString::from(text.to_string()),
-                            px(13. * self.zoom),
-                            &[run],
-                            None,
-                        )
-                        .width,
-                ) / self.zoom
+        if self.rename_site == RenameSite::List && self.inline_rename.as_ref() == Some(&e.path) {
+            let centered = matches!(
+                self.view,
+                ViewMode::ExtraLarge | ViewMode::Large | ViewMode::Medium
+            );
+            let max_width = if centered {
+                width
+            } else {
+                (f32::from(window.viewport_size().width) / self.zoom - 24.).clamp(48., 520.)
             };
-            let chars: Vec<char> = value.chars().collect();
-            let text_width = chars
-                .chunks(super::DRIVE_LABEL_LINE_CHARS)
-                .map(|chunk| measure(&chunk.iter().collect::<String>()))
-                .fold(0.0_f32, f32::max);
-            let max_width =
-                (f32::from(window.viewport_size().width) / self.zoom - 24.).clamp(48., 520.);
-            let editor_width = (text_width + measure("W") + 12.).clamp(48., max_width);
-            let lines = value
-                .chars()
-                .count()
-                .div_ceil(super::DRIVE_LABEL_LINE_CHARS)
-                .max(1);
-            let editor_height = 4. + lines as f32 * 20.;
-            // The editor is an overlay: growing it must not resize a details row.
-            return div()
-                .relative()
-                .w(ui(width.max(24.)))
-                .h(ui(22.))
-                .flex_shrink_0()
-                .child(
-                    gpui::deferred(
-                        gpui::anchored().snap_to_window().child(
-                            div()
-                                .id(("inline-rename", index))
-                                .w(ui(editor_width))
-                                .h(ui(editor_height))
-                                .bg(rgb(self.theme.input))
-                                .border_1()
-                                .border_color(rgb(self.theme.accent))
-                                .child(self.dialog_input.clone())
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                        ),
-                    )
-                    .with_priority(1),
-                )
-                .into_any_element();
+            return self.inline_rename_overlay(
+                ("inline-rename", index),
+                width,
+                max_width,
+                centered,
+                window,
+                cx,
+            );
         }
         let name = self.displayed_name(e);
         let source = cx.entity().downgrade();
@@ -3775,7 +3745,7 @@ impl Explorer {
         let hit_down = hit_test.clone();
         let tip_suppressed = self.tooltip_suppressed.clone();
         let tip_generation = self.tooltip_generation.clone();
-        let generation = self.generation;
+        let generation = tip_generation.get();
         let mut row = div()
             .id(("file", index))
             .when(!dragging_files, |d| {
@@ -3945,7 +3915,9 @@ impl Explorer {
         if details {
             for (id, width) in self.column_widths(self.layout_width) {
                 let cell = div().w(ui(width)).flex_shrink_0().px_3().when(
-                    id != "name" || self.inline_rename.as_ref() != Some(&entry.path),
+                    id != "name"
+                        || self.rename_site != RenameSite::List
+                        || self.inline_rename.as_ref() != Some(&entry.path),
                     |d| d.overflow_hidden(),
                 );
                 row = row.child(if id == "name" {
@@ -4483,7 +4455,50 @@ impl MenuItem {
     }
 }
 impl Explorer {
+    pub(super) fn open_new_menu_shortcut(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((kind, _)) = &self.popup else {
+            return false;
+        };
+        if kind != "background-menu" {
+            return false;
+        }
+        let mut offset = 8.;
+        for item in self.menu_items(kind, cx) {
+            if item.id == "submenu:new-menu" && item.enabled {
+                self.submenu = Some(("new-menu".into(), offset));
+                self.nested_submenu = None;
+                cx.notify();
+                return true;
+            }
+            offset += if item.id == "-" { 9. } else { 34. };
+        }
+        false
+    }
+
     fn menu_items(&self, kind: &str, cx: &App) -> Vec<MenuItem> {
+        if let Some(tab) = kind.strip_prefix("tab-menu:") {
+            let Some(index) = tab
+                .parse::<u64>()
+                .ok()
+                .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
+            else {
+                return Vec::new();
+            };
+            let item = |command, label| {
+                MenuItem::new(
+                    format!("tab-action:{command}:{tab}"),
+                    rust_explorer::i18n::text(label),
+                )
+            };
+            return vec![
+                item("duplicate", "复制标签页"),
+                item("detach", "将当前标签移至新窗口"),
+                MenuItem::new("-", ""),
+                item("close", "关闭标签页"),
+                item("others", "关闭其他标签页").enable(self.tabs.len() > 1),
+                item("right", "关闭右侧标签页").enable(index + 1 < self.tabs.len()),
+            ];
+        }
         if let Some(column) = kind.strip_prefix("filter-menu:") {
             let choices: Vec<(String, String)> = match column {
                 "name" => rust_explorer::file_filter::NAMES
@@ -5704,6 +5719,38 @@ impl Explorer {
 
     pub(super) fn menu_command(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
         self.menu_action_hover = None;
+        if let Some(action) = id.strip_prefix("tab-action:") {
+            self.popup = None;
+            if let Some((command, tab)) = action.split_once(':')
+                && let Ok(id) = tab.parse::<u64>()
+                && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
+            {
+                match command {
+                    "duplicate" => {
+                        let mut duplicate = self.tabs[index].clone();
+                        duplicate.id = next_tab_id();
+                        duplicate.reveal_targets.clear();
+                        self.tabs.push(duplicate);
+                        self.switch_tab(self.tabs.len() - 1, cx);
+                    }
+                    "detach" => self.detach_tab(id, cx),
+                    "close" => self.close_tab(index, cx),
+                    "others" | "right" => {
+                        if command == "others" {
+                            self.switch_tab(index, cx);
+                        }
+                        for remove in (0..self.tabs.len()).rev() {
+                            if remove > index || (command == "others" && remove < index) {
+                                self.close_tab(remove, cx);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            cx.notify();
+            return;
+        }
         if let Some(payload) = id.strip_prefix("shell-verb:") {
             match serde_json::from_str::<shell::Request>(payload) {
                 Ok(
@@ -5901,7 +5948,13 @@ impl Explorer {
             return;
         }
         if let Some(id) = id.strip_prefix("sort:") {
-            self.sort_current(column_sort(id), self.descending, cx);
+            let column = column_sort(id);
+            let descending = if self.sort == column {
+                self.descending
+            } else {
+                default_sort_descending(column)
+            };
+            self.sort_current(column, descending, cx);
             cx.notify();
             return;
         }

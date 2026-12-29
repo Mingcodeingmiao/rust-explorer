@@ -1226,6 +1226,8 @@ impl Explorer {
                                         this.inline_rename_overlay(
                                             ("tree-rename", index),
                                             width,
+                                            width,
+                                            false,
                                             window,
                                             cx,
                                         )
@@ -1669,6 +1671,8 @@ impl Explorer {
                     field.child(self.inline_rename_overlay(
                         ("volume-rename", index),
                         (*cell - 12.).max(80.),
+                        (*cell - 12.).max(80.),
+                        false,
                         window,
                         cx,
                     ))
@@ -1697,7 +1701,9 @@ impl Explorer {
                 .child(if editing {
                     self.inline_rename_overlay(
                         ("volume-rename", index),
-                        (width - 16.).clamp(80., 360.),
+                        label_width,
+                        label_width,
+                        grid,
                         window,
                         cx,
                     )

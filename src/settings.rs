@@ -275,6 +275,7 @@ pub struct Settings {
     /// Opening a folder in a new tab jumps to a tab that already shows it.
     pub focus_existing_tab: bool,
     pub startup_page: String,
+    pub zoom: f32,
     pub window_placement: Option<WindowPlacement>,
     pub separate_process: bool,
     pub full_path: bool,
@@ -330,6 +331,7 @@ impl Default for Settings {
             new_tab_page: Some(NewTabPage::QuickAccess),
             focus_existing_tab: false,
             startup_page: "quick-access".into(),
+            zoom: 1.,
             window_placement: None,
             separate_process: false,
             full_path: false,
@@ -414,6 +416,7 @@ impl Settings {
             new_tab_page,
             focus_existing_tab,
             startup_page,
+            zoom,
             window_placement,
             separate_process,
             full_path,

@@ -460,6 +460,7 @@ struct Explorer {
     entries: Arc<Vec<Entry>>,
     selected: BTreeSet<usize>,
     keyboard_cursor: Option<PathBuf>,
+    name_jump: Option<(u64, PathBuf, Instant, String)>,
     keyboard_focus_region: u8,
     view_wheel_remainder: f32,
     focus_item: Option<PathBuf>,
@@ -623,7 +624,6 @@ fn built_in_view(path: &std::path::Path, default_view: ViewMode) -> ViewMode {
 fn view_trace(message: impl std::fmt::Display) {
     rust_explorer::shell::menu_trace(format!("view: {message}"));
 }
-const DRIVE_LABEL_LINE_CHARS: usize = 23;
 
 impl Explorer {
     pub(super) fn begin_marquee(
@@ -723,6 +723,11 @@ impl Explorer {
             cx.global::<SharedSettings>().0.clone()
         } else {
             Settings::load()
+        };
+        let zoom = if settings.zoom.is_finite() {
+            settings.zoom.clamp(0.75, 2.)
+        } else {
+            1.
         };
         let settings_before_startup = settings.clone();
         if !cx.has_global::<SharedSettings>() && !Settings::exists() {
@@ -1167,6 +1172,7 @@ impl Explorer {
             entries: Arc::new(vec![]),
             selected: BTreeSet::new(),
             keyboard_cursor: None,
+            name_jump: None,
             keyboard_focus_region: 0,
             view_wheel_remainder: 0.,
             focus_item: None,
@@ -1215,7 +1221,7 @@ impl Explorer {
             shell_clipboard_seq: 0,
             list_scroll: ListState::new(0, ListAlignment::Top, px(160.)),
             reload_scope: None,
-            zoom: 1.,
+            zoom,
             layout_width: 0.,
             layout_mode: None,
             window_width: 1280.,
@@ -1850,7 +1856,7 @@ impl Explorer {
         let cancel = self.cancel.clone();
         let reveal = self.external_reveal.clone();
         self.generation += 1;
-        self.tooltip_generation.set(self.generation);
+        self.invalidate_file_tip();
         let generation = self.generation;
         let path = self.dir();
         if !navigation::is_shell_folder(&path) {
@@ -2820,6 +2826,11 @@ impl Explorer {
             shell::Request::QuickAccessPin { pinned, .. } => Some(*pinned),
             _ => None,
         };
+        let renamed_from = match &request {
+            shell::Request::Rename { path, .. } => Some(path.clone()),
+            _ => None,
+        };
+        let rename_scope = self.tabs[self.active].id;
         let menu_completion = menu_dismissal.clone();
         let task = cx.background_executor().spawn(async move {
             let result = shell::execute_controlled(request, control, menu_dismissal);
@@ -2887,6 +2898,17 @@ impl Explorer {
                     this.busy = false;
                 }
                 if let Some(response) = history {
+                    if let Some(original) = renamed_from.as_ref()
+                        && this.tabs[this.active].id == rename_scope
+                        && original.parent() == Some(this.dir().as_path())
+                        && response.error.is_none()
+                        && let Some((source, destination)) = &response.renamed
+                        && source == original
+                        && destination.parent() == original.parent()
+                    {
+                        this.external_reveal = vec![destination.clone()];
+                        this.reveal_pending = true;
+                    }
                     let direction = history_direction;
                     if response.warning.is_some() {
                         this.undo_stack.clear();
@@ -3448,6 +3470,11 @@ impl Explorer {
                     Dialog::Rename(_) | Dialog::RenameVolume { .. } | Dialog::RenameComputer { .. }
                 )
             );
+            v.wrap_chars = None;
+            v.wrap_width = None;
+            v.wrap_breaks.clear();
+            v.max_utf16_units = v.compact.then_some(255);
+            v.center_lines = false;
             v.double_click_select_all = matches!(
                 &self.dialog,
                 Some(
@@ -3617,80 +3644,76 @@ impl Explorer {
         &self,
         id: (&'static str, usize),
         width: f32,
+        max_width: f32,
+        centered: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let max_width = width.clamp(80., 360.);
-        let is_volume = matches!(self.dialog, Some(Dialog::RenameVolume { .. }));
-        let is_file = matches!(self.dialog, Some(Dialog::Rename(_)));
         let value = self.dialog_input.read(cx).value();
-        if is_volume || is_file {
-            self.dialog_input.update(cx, |input, _| {
-                input.compact = true;
-                // Hard-wrap the display in 23-character chunks. The value itself
-                // stays free of newlines because GPUI rejects them in shape_text.
-                input.wrap_chars = Some(DRIVE_LABEL_LINE_CHARS);
-                input.wrap_width = None;
-                input.single_line_scroll = false;
-            });
-        } else {
-            self.dialog_input.update(cx, |input, _| {
-                input.wrap_chars = None;
-                input.wrap_width = None;
-            });
-        }
-        let lines = if is_volume || is_file {
-            let chars = value.chars().count();
-            chars.div_ceil(DRIVE_LABEL_LINE_CHARS).clamp(1, 12)
-        } else {
-            1
+        let max_width = max_width.max(48.);
+        let run = TextRun {
+            len: value.len(),
+            font: font("Microsoft YaHei UI"),
+            color: rgb(self.theme.text).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
         };
-        let height = 24. + (lines.saturating_sub(1) as f32) * 18.;
-        // The editor box follows the longest 23-character line plus one
-        // character of breathing room, capped by the tile/list label width.
-        let width = if is_volume {
-            let measure = |text: &str| {
-                let run = TextRun {
-                    len: text.len(),
-                    font: font("Microsoft YaHei UI"),
-                    color: rgb(self.theme.text).into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                f32::from(
-                    window
-                        .text_system()
-                        .shape_line(
-                            SharedString::from(text.to_string()),
-                            px(13. * self.zoom),
-                            &[run],
-                            None,
-                        )
-                        .width,
-                ) / self.zoom
-            };
-            let chars: Vec<char> = value.chars().collect();
-            let text_width = chars
-                .chunks(DRIVE_LABEL_LINE_CHARS)
-                .map(|chunk| measure(&chunk.iter().collect::<String>()))
-                .fold(0.0_f32, f32::max);
-            (text_width + measure("W") + 12.).clamp(60., max_width)
-        } else {
+        let wrap_width = px((max_width - 10.) * self.zoom);
+        let shaped = window
+            .text_system()
+            .shape_text(
+                value.into(),
+                px(13. * self.zoom),
+                &[run],
+                Some(wrap_width),
+                None,
+            )
+            .ok();
+        let line = shaped.as_ref().and_then(|lines| lines.first());
+        let editor_width = if centered {
             max_width
+        } else {
+            let text_width = line.map_or(0., |line| {
+                f32::from(line.unwrapped_layout.width) / self.zoom
+            });
+            (text_width + 14.).clamp(48., max_width)
         };
+        let mut breaks = Vec::new();
+        if let Some(line) = line {
+            breaks.extend(line.wrap_boundaries.iter().filter_map(|boundary| {
+                let index =
+                    line.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index;
+                (index > 0 && index < line.text.len() && line.text.is_char_boundary(index))
+                    .then_some(index)
+            }));
+            breaks.sort_unstable();
+            breaks.dedup();
+        }
+        let editor_height = 4. + (breaks.len() + 1) as f32 * 20.;
+        self.dialog_input.update(cx, |input, _| {
+            input.compact = true;
+            input.wrap_chars = None;
+            input.wrap_width = None;
+            input.wrap_breaks = breaks;
+            input.center_lines = centered;
+            input.single_line_scroll = false;
+        });
         div()
             .relative()
             .w(ui(width.max(24.)))
-            .h(ui(height))
+            .h(ui(22.))
             .flex_shrink_0()
             .child(
                 gpui::deferred(
                     gpui::anchored().snap_to_window().child(
                         div()
                             .id(id)
-                            .w(ui(width))
-                            .h(ui(height))
+                            .w(ui(editor_width))
+                            .h(ui(editor_height))
+                            .px(ui(3.))
+                            .py(ui(1.))
+                            .line_height(ui(20.))
                             .bg(rgb(self.theme.input))
                             .border_1()
                             .border_color(rgb(self.theme.accent))
@@ -3907,6 +3930,73 @@ impl Explorer {
             self.switch_tab(self.active, cx);
         }
     }
+    fn invalidate_file_tip(&self) {
+        self.tooltip_generation
+            .set(self.tooltip_generation.get().wrapping_add(1));
+        rust_explorer::file_tip::hide_current();
+    }
+
+    fn jump_to_name(&mut self, letter: char, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window)
+            || self.popup.is_some()
+            || self.dialog.is_some()
+            || self.options.is_some()
+            || self.loading
+        {
+            return;
+        }
+        let tab = self.tabs[self.active].id;
+        let folder = self.dir();
+        let now = Instant::now();
+        let letter = letter.to_ascii_lowercase();
+        let mut prefix = self
+            .name_jump
+            .take()
+            .filter(|(id, path, last, _)| {
+                *id == tab && *path == folder && now.duration_since(*last) < Duration::from_secs(1)
+            })
+            .map(|(_, _, _, prefix)| prefix)
+            .unwrap_or_default();
+        let cycle = prefix.len() == 1 && prefix.starts_with(letter);
+        if !cycle {
+            prefix.push(letter);
+        }
+        let visible = self.visible_file_order();
+        let current = self.focus_item.as_ref().and_then(|path| {
+            visible
+                .iter()
+                .position(|index| self.entries[*index].path == *path)
+        });
+        let start = if prefix.len() > 1 {
+            current.unwrap_or(0)
+        } else {
+            current.map_or(0, |index| index + 1)
+        };
+        let find = |text: &str| {
+            visible
+                .iter()
+                .cycle()
+                .skip(start)
+                .take(visible.len())
+                .copied()
+                .find(|index| self.entries[*index].name.to_lowercase().starts_with(text))
+        };
+        let matched = find(&prefix).or_else(|| {
+            prefix.clear();
+            prefix.push(letter);
+            find(&prefix)
+        });
+        self.name_jump = Some((tab, folder, now, prefix));
+        if let Some(index) = matched {
+            self.invalidate_file_tip();
+            self.select(index, false, false, window, cx);
+            let path = self.entries[index].path.clone();
+            self.keyboard_cursor = Some(path.clone());
+            self.reveal_keyboard_item(index);
+            cx.notify();
+        }
+    }
+
     fn key_move(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         self.key_navigate(NavigationStep::Vertical(delta), false, false, window, cx);
     }
@@ -4078,6 +4168,11 @@ impl Explorer {
             self.select(index, false, extend, window, cx);
         }
         self.keyboard_cursor = Some(self.entries[index].path.clone());
+        self.reveal_keyboard_item(index);
+        cx.notify();
+    }
+
+    fn reveal_keyboard_item(&self, index: usize) {
         if let Some(row) = self.display_row(index) {
             if self.high_performance_active() {
                 let top = self.high_performance_row.get().floor() as usize;
@@ -4118,7 +4213,6 @@ impl Explorer {
                 }
             }
         }
-        cx.notify();
     }
     /// Display row that holds an entry, when the current view shows it.
     fn display_row(&self, index: usize) -> Option<usize> {
@@ -4395,6 +4489,8 @@ impl Explorer {
         } else {
             (self.zoom + delta).clamp(0.75, 2.)
         };
+        self.settings.zoom = self.zoom;
+        self.save_settings(cx);
         window.set_rem_size(px(16. * self.zoom));
         self.invalidate_list();
         self.list_scroll.scroll_to(offset);
@@ -6078,6 +6174,25 @@ impl Render for Explorer {
             // GPUI's automatic focus handler prevents the default Win32
             // non-client action. Keep it below the native caption hit regions.
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
+                let key = &e.keystroke;
+                let modifiers = key.modifiers;
+                if modifiers.control || modifiers.alt || modifiers.platform {
+                    return;
+                }
+                if key.key.eq_ignore_ascii_case("w")
+                    && !modifiers.shift
+                    && v.open_new_menu_shortcut(cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
+                if key.key.len() == 1
+                    && let Some(letter) = key.key.chars().next().filter(char::is_ascii_alphabetic)
+                {
+                    v.jump_to_name(letter, window, cx);
+                }
+            }))
             .flex_1()
             .min_h_0()
             .flex()

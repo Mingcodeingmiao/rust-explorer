@@ -111,6 +111,9 @@ impl Transaction {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Response {
     pub inverse: Transaction,
+    /// Actual Shell paths, independent of whether an inverse could be recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<(PathBuf, PathBuf)>,
     /// Present for undo/redo execution, containing only unexecuted source actions.
     pub remaining: Option<Transaction>,
     pub warning: Option<String>,
@@ -396,6 +399,7 @@ impl Sink_Impl {
         target: Ref<'_, IShellItem>,
         hr: HRESULT,
         copied: bool,
+        renamed: bool,
     ) {
         let parsing_name = target.as_ref().and_then(|item| unsafe {
             let text = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).ok()?;
@@ -427,6 +431,9 @@ impl Sink_Impl {
         };
         if source == target {
             return;
+        }
+        if renamed {
+            state.response.renamed = Some((source.clone(), target.clone()));
         }
         if state.before.contains(&key(&target)) {
             state.response.warning =
@@ -469,7 +476,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         h: HRESULT,
         t: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.post(s, t, h, false);
+        self.post(s, t, h, false, true);
         Ok(())
     }
     fn PreMoveItem(
@@ -505,7 +512,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         h: HRESULT,
         t: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.post(s, t, h, false);
+        self.post(s, t, h, false, false);
         Ok(())
     }
     fn PreCopyItem(
@@ -527,7 +534,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         h: HRESULT,
         t: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.post(s, t, h, true);
+        self.post(s, t, h, true, false);
         Ok(())
     }
     fn PreDeleteItem(&self, _: u32, s: Ref<'_, IShellItem>) -> windows::core::Result<()> {
@@ -543,7 +550,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         h: HRESULT,
         t: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.post(s, t, h, false);
+        self.post(s, t, h, false, false);
         Ok(())
     }
     fn PreNewItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {

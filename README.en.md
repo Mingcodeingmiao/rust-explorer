@@ -1,53 +1,69 @@
 # Rust Explorer
 
-A native Windows file manager built with **Rust and GPUI**, without a browser or WebView2 runtime.
+[![Windows CI](https://github.com/Mingcodeingmiao/rust-explorer/actions/workflows/ci.yml/badge.svg)](https://github.com/Mingcodeingmiao/rust-explorer/actions/workflows/ci.yml)
+[![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-[中文](README.md) · [Downloads](https://github.com/Mingcodeingmiao/rust-explorer/releases) · [Changelog](CHANGELOG.md) · [Known limitations](KNOWN_ISSUES.md)
+<img src="resources/app-icon/rust-explorer-128.png" width="80" height="80" alt="Rust Explorer">
 
-Version **0.9.2** improves native context menu prewarming, adds Open in Terminal, and fixes rename highlighting and size caching. [Release notes (Chinese)](docs/v0.9.2.md)
 
-> [!WARNING]
-> **Windows native context menus still have known issues and are not fully fixed.** Some Windows 10 environments may still show inconsistent light/dark styling for file menus. Behavior varies with Windows versions and installed Shell extensions. This is an incremental update, not a complete context-menu fix.
+**A native Windows file manager built with Rust and GPUI, with Windows File Explorer as its reference.**
 
-Run the standalone Windows x64 EXE directly, or extract the entire ZIP. Verify the download against `SHA256SUMS.txt`. If folder associations are enabled, restore the system default before moving the app and re-enabling them. [Download Rust Explorer](https://github.com/Mingcodeingmiao/rust-explorer/releases/latest) · [Recovery guide](docs/default-folder-browser.md)
+Open both apps side by side and compare the everyday workflows. Navigate with breadcrumbs and tabs, press F2 to rename an item, drag files between windows, and access Windows Shell commands from the context menu.
+
+Rust Explorer also adds tools of its own. Measure folder sizes to see what takes up space, find files with Everything, or open a terminal in the current directory. GPUI renders the desktop interface without requiring WebView2.
+
+[Download for Windows x64](https://github.com/Mingcodeingmiao/rust-explorer/releases/latest) · [0.9.3 release notes (Chinese)](docs/v0.9.3.md) · [简体中文](README.md)
+
+## Screenshots
+
+**Dark theme · Details and preview pane**
+
+![Example project folder in dark theme with Quick Access and a Markdown preview](docs/screenshot-dark.png)
+
+**Light theme · Large icons**
+
+![Example folders and files in the light theme Large icons view](docs/screenshot-light.png)
+
+## Install and update
+
+- Run the standalone EXE, or extract the entire ZIP and run `rust-explorer.exe`. Administrator access is usually unnecessary.
+- Release binaries are currently unsigned. Use `Get-FileHash <downloaded-file> -Algorithm SHA256` and compare its output with `SHA256SUMS.txt` on the release page.
+- Open **Folder Options → Language and Updates → Check for updates**. The app verifies the downloaded ZIP, backs up the existing executable, and restarts after applying the update.
+- Settings and the image cache are stored in `%LOCALAPPDATA%\RustExplorer`.
 
 ## Features
 
-- Tabs, breadcrumbs, navigation history and keyboard shortcuts.
-- Eight views, adjustable columns, sorting, grouping, filters and marquee selection; an optional fixed-pool high-performance mode falls back to the traditional implementation for unsupported views.
-- System Quick Access synchronization, resizable panes, and drive capacity views. Browse MTP devices such as Android phones, paste into internal storage, and create, rename, copy, move, or delete items. Copies and moves within the device use temporary space on the PC. [MTP release notes (Chinese)](docs/v0.8.2.md)
-- Native clipboard/Shell operations, Windows OLE file drag and drop, and receipt-based undo/redo. MTP items are permanently deleted; removable drives are checked for a usable Recycle Bin first.
-- Actual Windows Shell menus for files, folders, drives and backgrounds, including paste in the background menu and open-in-tab/window for folders.
-- Optional full Windows Shell menus display registered third-party commands. Disable the preference to use application menus, or explicitly open the full system menu.
-- Select **Check for updates** in Folder Options to download, verify, install, and restart when a new release is available. The previous executable is backed up before installation.
-- Asynchronous image, video-frame, PDF, font and folder thumbnails; shortcut arrows and translucent hidden items.
-- Light/dark/system themes, zoom, high-DPI icons and optional Everything integration.
+| Feature | What you can do |
+| --- | --- |
+| Browse and organize | Use tabs, Quick Access, address breadcrumbs, eight views, sorting, grouping, filters, and folder size calculations |
+| Work with files | Copy, move, rename, and recycle files. Undo or redo supported operations and drag local files between Rust Explorer and Windows Explorer |
+| Open context menus | Use the app menu or the full Windows Shell menu. Open folders in Terminal from the app menu |
+| Find and preview | Search with Everything when available, or search the current folder and its subfolders. View thumbnails for images, videos, PDFs, fonts, and folders |
+| Browse devices and customize | Browse drives and MTP devices. Choose light, dark, or system themes and use the app in English, Simplified Chinese, Japanese, or Korean |
 
-Providers run in background queues or helpers with timeouts and fallbacks. Helper isolation is not a security sandbox. Without usable Everything integration, search explicitly falls back to current-folder name filtering.
+[Keyboard shortcuts](docs/explorer-shortcuts.md) · [MTP limitations](docs/v0.8.2.md) · [Changelog](CHANGELOG.md)
 
-## Build and run
+## Known limitations
 
-Requires Windows 10/11 x64, stable Rust with the 2024 edition, Visual Studio C++ Build Tools and Windows SDK (`fxc.exe` for release shaders). MSVC is recommended.
+- **Default folder handling is still incomplete.** Some apps may open Windows Explorer or fail to highlight the target when you choose **Show in folder**. Restore your original associations under **Folder Options → Advanced**, including before moving the executable. [Setup and recovery guide](docs/default-folder-browser.md)
+- The full Windows menu depends on Windows and registered Shell extensions. Third-party extensions can delay menu loading, and Windows 10 styling may vary. You can switch back to the app menu in Folder Options. [Known issues](KNOWN_ISSUES.md)
+
+## Build from source
+
+Use Windows 10/11 x64, stable Rust, Visual Studio C++ Build Tools, and the Windows SDK. Release builds use the SDK's `fxc.exe`.
 
 ```powershell
 git clone https://github.com/Mingcodeingmiao/rust-explorer.git
-cd rust-explorer
-# Optional: download the official Everything SDK
-.\scripts\bootstrap.ps1
+Set-Location rust-explorer
 .\scripts\build.ps1 -Release
-.\dist\RustExplorer-windows-x64-native\rust-explorer.exe 'C:\'
+.\scripts\check.ps1
+.\scripts\package.ps1 -StandaloneExe
 ```
 
-For MSYS2 UCRT64, install `stable-x86_64-pc-windows-gnu` and use `scripts/build.ps1 -Gnu -Release`; the default GCC location is `C:\msys64\ucrt64\bin`. Review GNU runtime licenses before redistribution.
+Run `.\scripts\bootstrap.ps1` first if you need the Everything SDK. The packaging script uses existing build outputs. [Contributing guide](CONTRIBUTING.md)
 
-Download and extract the entire ZIP from Releases. Builds are currently unsigned; compare the published checksum. Settings and caches live in `%LOCALAPPDATA%\RustExplorer`. Everything requires an installed usable client and is optional.
+## Contribute
 
-## Development
+Use [GitHub Issues](https://github.com/Mingcodeingmiao/rust-explorer/issues) to share ideas or report problems. Include the app version, Windows version, DPI, view mode, and reproduction steps. Remove personal paths from screenshots.
 
-Run `scripts/check.ps1` for formatting, core library tests and desktop compilation checks. `scripts/package.ps1` packages the most recent build without building or testing it. Use disposable files for operation tests.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and the [0.6.2 validation report](docs/audit-0.6.2.md). Some technical notes are currently in Chinese.
-
-## License
-
-[Apache-2.0](LICENSE), with attribution in [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Windows icons load from the user's system at runtime; extracted system artwork and DLLs are not committed. The app icon is original AI-assisted artwork with retained creation notes. This independent project is not affiliated with Microsoft or the Rust Foundation.
+Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party licenses and credits. [Report a security issue](SECURITY.md)
