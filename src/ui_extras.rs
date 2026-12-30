@@ -726,11 +726,14 @@ impl Explorer {
                     };
                     let download = updater::download_verified(update, &control)
                         .map_err(|e| updater::error_message(&e))?;
-                    updater::install::prepare(&download, &control)
-                        .map(UpdateResult::Prepared)
-                        .map_err(|error| {
-                            format!("{}: {error:#}", rust_explorer::i18n::text("安装更新失败"))
-                        })
+                    let prepared = updater::install::prepare(&download, &control);
+                    let _ = std::fs::remove_file(&download.path);
+                    if let Some(parent) = download.path.parent() {
+                        let _ = std::fs::remove_dir(parent);
+                    }
+                    prepared.map(UpdateResult::Prepared).map_err(|error| {
+                        format!("{}: {error:#}", rust_explorer::i18n::text("安装更新失败"))
+                    })
                 })();
                 let _ = send.send(result);
             });
@@ -743,6 +746,9 @@ impl Explorer {
 
     pub(super) fn can_restart_for_update(&self, cx: &App) -> bool {
         cx.windows().len() == 1
+            && rust_explorer::operations::running() == 0
+            && self.pending_mutations == 0
+            && !self.replaying_history
             && !self.busy
             && !self.association_busy
             && !self.volume_busy
@@ -6003,17 +6009,20 @@ impl Explorer {
             if let Some(template) = self.templates.get(index).cloned() {
                 let folder = self.dir();
                 self.busy = true;
-                let task = cx
-                    .background_executor()
-                    .spawn(async move { new_file::create(&folder, &template) });
+                let task = cx.background_executor().spawn(async move {
+                    new_file::create(&folder, &template).map(|path| {
+                        let expected = rust_explorer::file_history::capture_created(&path);
+                        (path, expected)
+                    })
+                });
                 cx.spawn(async move |view, cx| {
                     let result = task.await;
                     let _ = view.update(cx, |v, cx| {
                         v.busy = false;
                         match result {
-                            Ok(path) => {
+                            Ok((path, expected)) => {
                                 v.pending_select = Some(path.clone());
-                                v.run_shell(shell::Request::RecordCreated { path }, cx);
+                                v.run_shell(shell::Request::RecordCreated { path, expected }, cx);
                             }
                             Err(e) => {
                                 v.error = Some(e.to_string());

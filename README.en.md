@@ -12,7 +12,7 @@ Open both apps side by side and compare the everyday workflows. Navigate with br
 
 Rust Explorer also adds tools of its own. Measure folder sizes to see what takes up space, find files with Everything, or open a terminal in the current directory. GPUI renders the desktop interface without requiring WebView2.
 
-[Download for Windows x64](https://github.com/Mingcodeingmiao/rust-explorer/releases/latest) · [0.9.3 release notes (Chinese)](docs/v0.9.3.md) · [简体中文](README.md)
+[Download for Windows x64](https://github.com/Mingcodeingmiao/rust-explorer/releases/latest) · [0.9.4 release notes (Chinese)](docs/v0.9.4.md) · [简体中文](README.md)
 
 ## Screenshots
 

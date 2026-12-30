@@ -17,6 +17,8 @@ pub const RESULT_LIMIT: u32 = 20_000;
 pub struct SearchResult {
     pub entries: Vec<Entry>,
     pub total: u32,
+    #[serde(default)]
+    pub truncated: bool,
     pub engine: String,
 }
 pub fn sdk_path() -> Option<PathBuf> {
@@ -218,14 +220,18 @@ fn recursive_names(query: &str, folder: &Path, cancel: &Arc<AtomicBool>) -> Resu
             {
                 entries.push(entry);
             }
-            if entries.len() >= RESULT_LIMIT as usize {
+            if entries.len() > RESULT_LIMIT as usize {
                 queue.clear();
                 break;
             }
         }
     }
+    let truncated = entries.len() > RESULT_LIMIT as usize;
+    let total = entries.len() as u32;
+    entries.truncate(RESULT_LIMIT as usize);
     Ok(SearchResult {
-        total: entries.len() as u32,
+        total,
+        truncated,
         entries,
         engine: crate::i18n::text("文件系统名称搜索").into(),
     })
@@ -321,6 +327,7 @@ pub fn sdk_query(query: &str) -> Result<SearchResult> {
         Ok(SearchResult {
             entries,
             total: total(),
+            truncated: total() > RESULT_LIMIT,
             engine: "Everything".into(),
         })
     }

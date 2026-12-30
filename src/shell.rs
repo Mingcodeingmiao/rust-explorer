@@ -441,6 +441,8 @@ pub enum Request {
     },
     RecordCreated {
         path: PathBuf,
+        #[serde(default)]
+        expected: Option<crate::file_history::Fingerprint>,
     },
     QuickAccessPin {
         path: PathBuf,
@@ -1847,7 +1849,9 @@ pub fn dispatch(request: Request) -> Result<()> {
             SHEmptyRecycleBinW(None, PCWSTR::null(), 0).map_err(Into::into)
         },
         Request::History { transaction } => crate::file_history::apply(transaction),
-        Request::RecordCreated { path } => crate::file_history::record_created(&path),
+        Request::RecordCreated { path, expected } => {
+            crate::file_history::record_created_checked(&path, expected.as_ref())
+        }
         Request::QuickAccessPin { path, pinned } => crate::quick_access::set_pinned(&path, pinned),
         Request::VolumeLabel { path } => {
             println!(

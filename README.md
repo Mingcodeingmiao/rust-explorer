@@ -11,7 +11,7 @@
 
 Rust Explorer 也提供自己的工具。用「统计大小」找出占用空间的目录，用 Everything 快速定位文件，也可以从当前目录直接打开终端。桌面界面由 GPUI 渲染，无需 WebView2。
 
-[下载 Windows x64](https://github.com/Mingcodeingmiao/rust-explorer/releases/latest) · [0.9.3 发行说明](docs/v0.9.3.md) · [English](README.en.md)
+[下载 Windows x64](https://github.com/Mingcodeingmiao/rust-explorer/releases/latest) · [0.9.4 发行说明](docs/v0.9.4.md) · [English](README.en.md)
 
 ## 界面预览
 

@@ -20,6 +20,7 @@ actions!(
         SelectLeft,
         SelectRight,
         SelectAll,
+        RestoreFilename,
         Home,
         End,
         ShowCharacterPalette,
@@ -50,6 +51,7 @@ pub struct TextInput {
     content: SharedString,
     placeholder: SharedString,
     selected_range: Range<usize>,
+    original_filename: Option<(SharedString, Range<usize>)>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
     last_lines: Vec<WrappedLine>,
@@ -81,6 +83,7 @@ impl TextInput {
             content: value.into(),
             placeholder: placeholder.to_owned().into(),
             selected_range: 0..0,
+            original_filename: None,
             selection_reversed: false,
             marked_range: None,
             last_lines: Vec::new(),
@@ -129,6 +132,7 @@ impl TextInput {
         }
     }
     pub fn set_value(&mut self, value: String, cx: &mut Context<Self>) {
+        self.original_filename = None;
         self.content = value.into();
         self.selected_range = self.content.len()..self.content.len();
         self.selection_reversed = false;
@@ -159,6 +163,21 @@ impl TextInput {
                 }
             }
         }
+        self.original_filename = Some((self.content.clone(), self.selected_range.clone()));
+        cx.notify();
+    }
+    fn restore_filename(&mut self, _: &RestoreFilename, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((original, selection)) = &self.original_filename else {
+            return;
+        };
+        self.content = original.clone();
+        self.selected_range = selection.clone();
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.is_selecting = false;
+        self.drag_anchor = None;
+        self.scroll_x = px(0.);
+        cx.emit(InputEvent::Changed);
         cx.notify();
     }
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
@@ -973,7 +992,11 @@ impl Render for TextInput {
         div()
             .relative()
             .flex()
-            .key_context("TextInput")
+            .key_context(if self.original_filename.is_some() {
+                "TextInput FilenameEdit"
+            } else {
+                "TextInput"
+            })
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
@@ -983,6 +1006,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
             .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::restore_filename))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
             .on_action(cx.listener(Self::show_character_palette))
@@ -1058,6 +1082,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-left", SelectLeft, Some("TextInput")),
         KeyBinding::new("shift-right", SelectRight, Some("TextInput")),
         KeyBinding::new("ctrl-a", SelectAll, Some("TextInput")),
+        KeyBinding::new("ctrl-z", RestoreFilename, Some("FilenameEdit")),
         KeyBinding::new("ctrl-v", Paste, Some("TextInput")),
         KeyBinding::new("ctrl-c", Copy, Some("TextInput")),
         KeyBinding::new("ctrl-x", Cut, Some("TextInput")),
