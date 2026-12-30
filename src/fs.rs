@@ -482,6 +482,7 @@ fn find_time(time: windows::Win32::Foundation::FILETIME) -> Option<SystemTime> {
 
 pub fn valid_name(name: &str) -> Result<()> {
     if name.is_empty()
+        || name.encode_utf16().count() > 255
         || name.ends_with(['.', ' '])
         || name.chars().any(|v| v < ' ' || "<>:\"/\\|?*".contains(v))
     {

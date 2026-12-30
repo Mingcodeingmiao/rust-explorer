@@ -214,6 +214,74 @@ fn verify_complete(local: &Path, expected: &Inventory) -> Result<()> {
     Ok(())
 }
 
+fn verified_move_leaf(expected: &Inventory, relative: &Path) -> bool {
+    expected
+        .get(relative)
+        .is_some_and(|(directory, _, _)| !directory)
+}
+
+fn delete_verified(root: &Path, expected: &Inventory) -> Result<()> {
+    use windows::Win32::{System::Com::*, UI::Shell::*};
+    ensure!(
+        inventory(root)? == *expected,
+        "Source changed; source retained"
+    );
+    let mut objects = Vec::new();
+    let mut pending = vec![(PathBuf::new(), root.to_path_buf())];
+    while let Some((relative, path)) = pending.pop() {
+        let entry = crate::shell_folder::entry(&path)?;
+        ensure!(
+            expected.get(&relative)
+                == Some(&(
+                    entry.directory,
+                    if entry.directory { 0 } else { entry.size },
+                    entry.modified
+                )),
+            "Source changed; source retained"
+        );
+        objects.push((relative.clone(), path.clone()));
+        if entry.directory {
+            for child in crate::shell_folder::list_complete(&path)?.entries {
+                let name = relative.join(&child.name);
+                ensure!(
+                    expected.contains_key(&name),
+                    "New source content; source retained"
+                );
+                pending.push((name, child.path));
+            }
+        }
+    }
+    ensure!(objects.len() == expected.len(), "Source inventory changed");
+    // A Shell provider can recursively delete folders. Retain them so
+    // a file arriving after inventory verification cannot be swept up.
+    for (relative, path) in objects {
+        ensure!(!super::stop_requested(), "Operation cancelled");
+        if !verified_move_leaf(expected, &relative) {
+            continue;
+        }
+        let entry = crate::shell_folder::entry(&path)?;
+        ensure!(
+            !entry.directory
+                && expected.get(&relative) == Some(&(false, entry.size, entry.modified)),
+            "Source object changed; cleanup stopped"
+        );
+        unsafe {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            let _cancel = super::attach_cancellation(&op)?;
+            op.SetOperationFlags(FILEOPERATION_FLAGS(
+                FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOFX_EARLYFAILURE.0,
+            ))?;
+            op.DeleteItem(&super::item(&path)?, None)?;
+            op.PerformOperations()?;
+            ensure!(
+                !op.GetAnyOperationsAborted()?.as_bool(),
+                "Device cleanup failed"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn same_contents_metadata(expected: &Inventory, actual: &Inventory) -> bool {
     expected.len() == actual.len()
         && expected.iter().all(|(path, (directory, size, _))| {
@@ -339,10 +407,16 @@ pub(super) fn transfer(paths: &[PathBuf], destination: &Path, moving: bool) -> R
         // A move already authorizes removing the verified source. Do not use
         // Delete's WANTNUKEWARNING here: that opens a second confirmation and
         // leaves a background move waiting even though the target is complete.
-        dispatch(Request::PermanentDelete {
-            paths: paths.to_vec(),
-        })
-        .context("目标复制并校验成功，但源项目删除未完成")?;
+        // Delete only objects present in the verified inventory. Never enumerate
+        // new children into the deletion queue after verification.
+        for (index, source) in sources.iter().enumerate() {
+            delete_verified(&source.path, &inventories[index])?;
+        }
+        if sources.iter().any(|source| source.directory) {
+            crate::file_history::barrier(
+                "Files moved. Source folders were retained to protect files added during transfer.",
+            );
+        }
     }
     Ok(())
 }
@@ -432,5 +506,34 @@ mod tests {
             root
         };
         assert!(!root.exists());
+    }
+}
+
+#[cfg(test)]
+mod move_cleanup_tests {
+    use super::*;
+    #[test]
+    fn late_file_is_not_in_move_cleanup() {
+        let root = std::env::temp_dir().join(format!("re-mtp-cleanup-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let verified = PathBuf::from("verified.txt");
+        let added = PathBuf::from("added.txt");
+        std::fs::write(root.join(&verified), b"moved").unwrap();
+        let inventory = Inventory::from([
+            (PathBuf::new(), (true, 0, None)),
+            (verified.clone(), (false, 5, None)),
+        ]);
+        std::fs::write(root.join(&added), b"keep").unwrap();
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let entry = entry.unwrap();
+            if verified_move_leaf(&inventory, Path::new(&entry.file_name())) {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        assert!(!verified_move_leaf(&inventory, Path::new("")));
+        assert!(!root.join(verified).exists());
+        assert_eq!(std::fs::read(root.join(&added)).unwrap(), b"keep");
+        std::fs::remove_file(root.join(added)).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }

@@ -174,6 +174,11 @@ fn fingerprint(path: &Path) -> Result<Fingerprint> {
         // Never traverse reparse points into another tree or volume.
         if meta.is_dir() && meta.file_attributes() & 0x400 == 0 {
             for child in std::fs::read_dir(&current)? {
+                ensure!(
+                    records.len() + pending.len() < 50_000
+                        && started.elapsed() < std::time::Duration::from_secs(3),
+                    "Undo inventory budget exceeded"
+                );
                 let child = child?;
                 pending.push((child.path(), relative.join(child.file_name())));
             }
@@ -226,6 +231,31 @@ fn wide(path: &Path) -> Vec<u16> {
 fn key(path: &Path) -> String {
     path.to_string_lossy().trim_end_matches('\\').to_lowercase()
 }
+fn changes_only_case(from: &Path, to: &Path) -> bool {
+    from != to && from.parent() == to.parent() && key(from) == key(to)
+}
+
+fn rename_destination_available(from: &Path, to: &Path) -> bool {
+    if vacant(to) {
+        return true;
+    }
+    if !changes_only_case(from, to) {
+        return false;
+    }
+    // Case-sensitive directories can hold both names, even as hard links.
+    let Some(parent) = to.parent() else {
+        return false;
+    };
+    let Ok(mut entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    !entries.any(|entry| {
+        entry.map_or(true, |entry| {
+            Some(entry.file_name().as_os_str()) == to.file_name()
+        })
+    }) && file_identity(from).is_ok_and(|id| file_identity(to).is_ok_and(|target| target == id))
+}
+
 fn vacant(path: &Path) -> bool {
     matches!(std::fs::symlink_metadata(path),Err(error) if error.kind()==std::io::ErrorKind::NotFound)
 }
@@ -336,6 +366,8 @@ fn restore_recycled(from: &Path, to: &Path, expected: &Fingerprint) -> Result<()
 struct State {
     roots: BTreeSet<String>,
     before: BTreeSet<String>,
+    scanned_destinations: BTreeSet<String>,
+    case_rename_source: Option<PathBuf>,
     response: Response,
     enabled: bool,
     strict: bool,
@@ -350,6 +382,9 @@ struct Sink {
 }
 impl Sink_Impl {
     fn remember_destinations(state: &mut State, folder: &Path) {
+        if !state.scanned_destinations.insert(key(folder)) {
+            return;
+        }
         let started = std::time::Instant::now();
         let scan = (|| -> std::io::Result<()> {
             for (index, item) in std::fs::read_dir(folder)?.enumerate() {
@@ -435,7 +470,10 @@ impl Sink_Impl {
         if renamed {
             state.response.renamed = Some((source.clone(), target.clone()));
         }
-        if state.before.contains(&key(&target)) {
+        let same_item_case_change = renamed
+            && state.case_rename_source.as_ref() == Some(&source)
+            && changes_only_case(&source, &target);
+        if state.before.contains(&key(&target)) && !same_item_case_change {
             state.response.warning =
                 Some("本次包含覆盖或目录合并，不提供撤销，避免损坏原有文件".into());
             return;
@@ -457,14 +495,28 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         &self,
         _: u32,
         s: Ref<'_, IShellItem>,
-        _: &PCWSTR,
+        name: &PCWSTR,
     ) -> windows::core::Result<()> {
-        // The source parent is the rename destination directory.
-        if let Some(path) = shell_path(s) {
-            if let Some(parent) = path.parent() {
-                let mut state = self.state.lock().unwrap();
-                Self::remember_destinations(&mut state, parent);
+        if let Some(item) = s.as_ref() {
+            self.recheck(item)?;
+        }
+        if let Some(path) = shell_path(s)
+            && let Some(parent) = path.parent()
+        {
+            let target = unsafe { name.to_string().ok() }.map(|name| parent.join(name));
+            let mut state = self.state.lock().unwrap();
+            let available = target
+                .as_ref()
+                .is_some_and(|target| rename_destination_available(&path, target));
+            if state.strict && !available {
+                return Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_ABORT,
+                ));
             }
+            state.case_rename_source = target
+                .filter(|target| available && changes_only_case(&path, target))
+                .map(|_| path.clone());
+            Self::remember_destinations(&mut state, parent);
         }
         Ok(())
     }
@@ -675,12 +727,40 @@ impl Drop for Recorder {
         emit(&state.response);
     }
 }
+pub fn capture_created(path: &Path) -> Option<Fingerprint> {
+    let value = fingerprint(path).ok()?;
+    if std::fs::symlink_metadata(path).ok()?.is_dir() && value.0.len() != 1 {
+        return None;
+    }
+    Some(value)
+}
+pub fn record_created_checked(path: &Path, expected: Option<&Fingerprint>) -> Result<()> {
+    if expected.is_none() || capture_created(path).as_ref() != expected {
+        barrier("Created item changed before undo recording; undo unavailable");
+        return Ok(());
+    }
+    emit(&Response {
+        inverse: Transaction {
+            actions: vec![Action::Recycle {
+                path: path.to_path_buf(),
+                fingerprint: expected.unwrap().clone(),
+            }],
+        },
+        ..Response::default()
+    });
+    Ok(())
+}
 pub fn record_created(path: &Path) -> Result<()> {
+    let initial = fingerprint(path)?;
+    if std::fs::symlink_metadata(path)?.is_dir() && initial.0.len() != 1 {
+        barrier("New folder changed before undo recording; undo unavailable");
+        return Ok(());
+    }
     let response = Response {
         inverse: Transaction {
             actions: vec![Action::Recycle {
                 path: path.to_path_buf(),
-                fingerprint: fingerprint(path)?,
+                fingerprint: initial,
             }],
         },
         ..Response::default()
@@ -719,7 +799,7 @@ pub fn apply(transaction: Transaction) -> Result<()> {
         );
         if let Action::Move { to, .. } = action {
             ensure!(
-                vacant(to),
+                rename_destination_available(source, to),
                 "原位置已有项目或无法读取，拒绝覆盖：{}",
                 to.display()
             );
@@ -791,7 +871,11 @@ pub fn apply(transaction: Transaction) -> Result<()> {
                         None,
                     )?;
                     let name = wide(Path::new(to.file_name().context("缺少目标名称")?));
-                    op.MoveItem(&source, &destination, PCWSTR(name.as_ptr()), None)?;
+                    if changes_only_case(&from, &to) {
+                        op.RenameItem(&source, PCWSTR(name.as_ptr()), None)?;
+                    } else {
+                        op.MoveItem(&source, &destination, PCWSTR(name.as_ptr()), None)?;
+                    }
                 }
                 Action::Recycle { path, .. } => {
                     let source: IShellItem =
@@ -885,5 +969,118 @@ mod tests {
         assert!(!recycled_item(Path::new(
             "C:\\$Recycle.Bin\\S-1-5-21-1\\$Iabc.txt"
         )));
+    }
+}
+
+#[cfg(test)]
+mod audit_regressions {
+    use super::*;
+    #[test]
+    fn destination_inventory_is_taken_once_per_batch() {
+        let root = std::env::temp_dir().join(format!("re-inventory-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = State::default();
+        Sink_Impl::remember_destinations(&mut state, &root);
+        let later = root.join("later");
+        std::fs::write(&later, b"later").unwrap();
+        Sink_Impl::remember_destinations(&mut state, &root);
+        assert!(!state.before.contains(&key(&later)));
+        std::fs::remove_file(later).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod rename_round_trip {
+    use super::*;
+    #[test]
+    fn native_rename_undo_redo_preserves_contents_and_rejects_modified_target() {
+        let root = std::env::temp_dir().join(format!(
+            "re-rename-roundtrip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let old = root.join("original.txt");
+        let new = root.join("renamed.txt");
+        std::fs::write(&old, b"owned fixture").unwrap();
+        crate::shell::dispatch(crate::shell::Request::Rename {
+            path: old.clone(),
+            name: "renamed.txt".into(),
+        })
+        .unwrap();
+        assert!(!old.exists());
+        let expected = fingerprint(&new).unwrap();
+        crate::shell::dispatch(crate::shell::Request::History {
+            transaction: Transaction {
+                actions: vec![Action::Move {
+                    from: new.clone(),
+                    to: old.clone(),
+                    fingerprint: expected,
+                    shell_name: None,
+                }],
+            },
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"owned fixture");
+        let expected = fingerprint(&old).unwrap();
+        crate::shell::dispatch(crate::shell::Request::History {
+            transaction: Transaction {
+                actions: vec![Action::Move {
+                    from: old.clone(),
+                    to: new.clone(),
+                    fingerprint: expected,
+                    shell_name: None,
+                }],
+            },
+        })
+        .unwrap();
+        let expected = fingerprint(&new).unwrap();
+        std::fs::write(&new, b"changed externally").unwrap();
+        assert!(
+            crate::shell::dispatch(crate::shell::Request::History {
+                transaction: Transaction {
+                    actions: vec![Action::Move {
+                        from: new.clone(),
+                        to: old.clone(),
+                        fingerprint: expected,
+                        shell_name: None
+                    }]
+                }
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&new).unwrap(), b"changed externally");
+        std::fs::remove_file(new).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod creation_receipt_regressions {
+    use super::*;
+    #[test]
+    fn captured_creation_rejects_later_children_and_replacement() {
+        let root = std::env::temp_dir().join(format!(
+            "re-create-receipt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let initial = capture_created(&root).unwrap();
+        let child = root.join("external");
+        std::fs::write(&child, b"external").unwrap();
+        assert!(capture_created(&root).is_none());
+        std::fs::remove_file(child).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        assert_ne!(capture_created(&root), Some(initial));
+        std::fs::remove_dir(root).unwrap();
     }
 }

@@ -20,6 +20,8 @@ jobs:
         shell: pwsh
         run: ./scripts/bootstrap.ps1
       - name: Build MSVC release
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
         shell: pwsh
         run: ./scripts/build.ps1 -Release
       - name: Package binary, notices and checksum

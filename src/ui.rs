@@ -491,6 +491,8 @@ struct Explorer {
     undo_stack: Vec<rust_explorer::file_history::Transaction>,
     redo_stack: Vec<rust_explorer::file_history::Transaction>,
     pending_mutations: usize,
+    pending_renames: usize,
+    undo_pending_rename: bool,
     replaying_history: bool,
     status: String,
     error: Option<String>,
@@ -1197,6 +1199,8 @@ impl Explorer {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             pending_mutations: 0,
+            pending_renames: 0,
+            undo_pending_rename: false,
             replaying_history: false,
             status: String::new(),
             error: None,
@@ -1830,7 +1834,10 @@ impl Explorer {
             .any(|p| p.parent() != Some(path.as_path()))
         {
             self.tabs[self.active].reveal_targets.clear();
-            self.external_reveal.clear();
+        }
+        self.external_reveal
+            .retain(|target| target.parent() == Some(path.as_path()));
+        if self.external_reveal.is_empty() {
             self.reveal_pending = false;
         }
         self.ctrl_open_selection = None;
@@ -2004,16 +2011,12 @@ impl Explorer {
                 } else {
                     let result = search::query(&query, &path, &cancel)?;
                     let shown = result.entries.len();
-                    let status = rust_explorer::trf!(
-                        "{} · {} 个结果{}",
-                        rust_explorer::i18n::text(&result.engine),
-                        result.total,
-                        if result.total as usize > shown {
-                            rust_explorer::trf!(" · 显示前 {shown} 项，请缩小查询")
-                        } else {
-                            String::new()
-                        }
-                    );
+                    let engine = rust_explorer::i18n::text(&result.engine);
+                    let status = if result.truncated || result.total as usize > shown {
+                        rust_explorer::trf!("{engine} ? ?????????? {shown} ?")
+                    } else {
+                        rust_explorer::trf!("{} ? {} ???{}", engine, result.total, "")
+                    };
                     (result.entries, status)
                 };
                 if !hidden {
@@ -2604,6 +2607,16 @@ impl Explorer {
         }
     }
     fn replay_history(&mut self, redo: bool, cx: &mut Context<Self>) {
+        // The Shell receipt may arrive after the user presses Ctrl+Z.
+        if !redo
+            && self.pending_mutations == 1
+            && self.pending_renames == 1
+            && self.dialog.is_none()
+            && self.options.is_none()
+        {
+            self.undo_pending_rename = true;
+            return;
+        }
         if self.busy
             || self.pending_mutations > 0
             || self.dialog.is_some()
@@ -2726,10 +2739,13 @@ impl Explorer {
         if let Some(menu) = menu_dismissal.clone() {
             let fallback = match &request {
                 shell::Request::ThemedMenu { paths, folder, .. }
-                    if *folder == self.dir()
+                    if (*folder == self.dir()
+                        || (volumes::is_computer(&self.dir())
+                            && folder
+                                == &PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")))
                         && !rust_explorer::shell_folder::is_recycle_bin_path(folder) =>
                 {
-                    Some((folder.clone(), paths.clone(), false))
+                    Some((self.dir(), paths.clone(), false))
                 }
                 shell::Request::ComputerMenu { .. } => Some((self.dir(), self.paths(), true)),
                 _ => None,
@@ -2830,6 +2846,9 @@ impl Explorer {
             shell::Request::Rename { path, .. } => Some(path.clone()),
             _ => None,
         };
+        if renamed_from.is_some() {
+            self.pending_renames += 1;
+        }
         let rename_scope = self.tabs[self.active].id;
         let menu_completion = menu_dismissal.clone();
         let task = cx.background_executor().spawn(async move {
@@ -2897,7 +2916,42 @@ impl Explorer {
                 if !passive && !concurrent {
                     this.busy = false;
                 }
+                let undo_after_rename = if renamed_from.is_some() {
+                    this.pending_renames -= 1;
+                    std::mem::take(&mut this.undo_pending_rename)
+                        && this.tabs[this.active].id == rename_scope
+                        && this.pending_mutations == 0
+                } else {
+                    false
+                };
                 if let Some(response) = history {
+                    let replay_rename = undo_after_rename
+                        && response.renamed.is_some()
+                        && response.error.is_none()
+                        && response.warning.is_none()
+                        && !response.inverse.actions.is_empty();
+                    if history_direction.is_some()
+                        && response.error.is_none()
+                        && this.tabs[this.active].id == rename_scope
+                    {
+                        let targets: Vec<_> = response
+                            .inverse
+                            .actions
+                            .iter()
+                            .filter_map(|action| match action {
+                                rust_explorer::file_history::Action::Move { from, .. }
+                                    if from.parent() == Some(this.dir().as_path()) =>
+                                {
+                                    Some(from.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        if !targets.is_empty() {
+                            this.external_reveal = targets;
+                            this.reveal_pending = true;
+                        }
+                    }
                     if let Some(original) = renamed_from.as_ref()
                         && this.tabs[this.active].id == rename_scope
                         && original.parent() == Some(this.dir().as_path())
@@ -2938,6 +2992,12 @@ impl Explorer {
                     } else if !response.inverse.actions.is_empty() {
                         this.redo_stack.clear();
                         this.undo_stack.push(response.inverse);
+                    }
+                    if replay_rename {
+                        this.replay_history(false, cx);
+                        if this.replaying_history {
+                            return;
+                        }
                     }
                     let released_history = this.limit_history();
                     if response.error.is_none() {
@@ -3000,6 +3060,56 @@ impl Explorer {
                                 });
                             })
                             .detach();
+                        }
+                        return;
+                    }
+                    // Preserve the Shell menu target instead of reading the live selection.
+                    if command == "file-delete" {
+                        let paths = menu_paths.clone();
+                        let entity = cx.entity().downgrade();
+                        if let Some(own) = this.own_window {
+                            cx.defer(move |cx| {
+                                let _ = own.update(cx, |_, w, cx| {
+                                    let _ = entity.update(cx, |v, cx| {
+                                        if !paths.is_empty() {
+                                            let permanent = paths.iter().any(|p| {
+                                                rust_explorer::shell_folder::is_shell_path(p)
+                                            }) || !shell::can_recycle(&paths);
+                                            if permanent {
+                                                v.show_dialog(
+                                                    Dialog::PermanentDelete(paths),
+                                                    w,
+                                                    cx,
+                                                );
+                                            } else if v.settings.confirm_recycle_delete {
+                                                v.show_dialog(Dialog::RecycleDelete(paths), w, cx);
+                                            } else {
+                                                v.run_shell(shell::Request::Delete { paths }, cx);
+                                            }
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                        return;
+                    }
+                    if command == "file-paste" {
+                        if let Some(target) = menu_paths.first().cloned() {
+                            this.paste_into(target, cx);
+                        }
+                        return;
+                    }
+                    if matches!(command, "grant-access" | "remove-access" | "advanced-share") {
+                        if let Some(path) = menu_paths.first().cloned() {
+                            let request = if command == "advanced-share" {
+                                shell::Request::AdvancedShare { path }
+                            } else {
+                                shell::Request::SharingAccess {
+                                    path,
+                                    remove: command == "remove-access",
+                                }
+                            };
+                            this.run_shell(request, cx);
                         }
                         return;
                     }
@@ -3307,6 +3417,9 @@ impl Explorer {
         !navigation::is_virtual(&self.dir()) || self.dir().to_string_lossy().starts_with("mtp:")
     }
     fn paste(&mut self, cx: &mut Context<Self>) {
+        self.paste_into(self.dir(), cx);
+    }
+    fn paste_into(&mut self, destination: PathBuf, cx: &mut Context<Self>) {
         // A native Shell Copy/Cut writes the system clipboard. If that happened
         // after an MTP copy, the internal PIDL clipboard is stale and must not
         // win over the files the user just copied from a traditional menu.
@@ -3314,8 +3427,10 @@ impl Explorer {
         {
             self.shell_clipboard = None;
         }
-        if navigation::is_app_virtual(&self.dir()) || !self.can_paste() {
-            if self.is_device_root() {
+        if navigation::is_app_virtual(&destination)
+            || destination.to_string_lossy().starts_with("mtp-root:")
+        {
+            if destination.to_string_lossy().starts_with("mtp-root:") {
                 self.status =
                     rust_explorer::i18n::text("请先进入便携设备的内部存储或存储卡").into();
             }
@@ -3327,7 +3442,7 @@ impl Explorer {
                 self.run_shell(
                     shell::Request::Copy {
                         paths,
-                        destination: self.dir(),
+                        destination,
                         moving,
                     },
                     cx,
@@ -3342,7 +3457,7 @@ impl Explorer {
             Ok((paths, moving)) => self.run_shell(
                 shell::Request::Copy {
                     paths,
-                    destination: self.dir(),
+                    destination,
                     moving,
                 },
                 cx,
@@ -3384,17 +3499,21 @@ impl Explorer {
             let original_parent = parent.clone();
             let task = cx.background_executor().spawn(async move {
                 fs::create_numbered_folder_named(&parent, rust_explorer::i18n::text("新建文件夹"))
+                    .map(|path| {
+                        let expected = rust_explorer::file_history::capture_created(&path);
+                        (path, expected)
+                    })
             });
             cx.spawn(async move |view, cx| {
                 let result = task.await;
                 let _ = view.update(cx, |this, cx| {
                     this.busy = false;
                     match result {
-                        Ok(path) => {
+                        Ok((path, expected)) => {
                             if this.dir() == original_parent {
                                 this.pending_select = Some(path.clone());
                             }
-                            this.run_shell(shell::Request::RecordCreated { path }, cx);
+                            this.run_shell(shell::Request::RecordCreated { path, expected }, cx);
                         }
                         Err(error) => {
                             this.error = Some(error.to_string());
@@ -3617,15 +3736,20 @@ impl Explorer {
             Dialog::NewFolder => {
                 let path = self.dir().join(name);
                 let created = path.clone();
-                let task = cx
-                    .background_executor()
-                    .spawn(async move { std::fs::create_dir(path) });
+                let task = cx.background_executor().spawn(async move {
+                    std::fs::create_dir(&path)?;
+                    Ok::<_, std::io::Error>(rust_explorer::file_history::capture_created(&path))
+                });
                 cx.spawn(async move |view, cx| {
                     let result = task.await;
                     view.update(cx, |this, cx| match result {
-                        Ok(()) => {
-                            this.run_shell(shell::Request::RecordCreated { path: created }, cx)
-                        }
+                        Ok(expected) => this.run_shell(
+                            shell::Request::RecordCreated {
+                                path: created,
+                                expected,
+                            },
+                            cx,
+                        ),
                         Err(e) => {
                             this.error = Some(e.to_string());
                             cx.notify();
@@ -4667,7 +4791,7 @@ fn operation_details(request: &shell::Request) -> String {
         | shell::Request::FontPreview { path }
         | shell::Request::VolumeLabel { path }
         | shell::Request::AdvancedShare { path }
-        | shell::Request::RecordCreated { path }
+        | shell::Request::RecordCreated { path, .. }
         | shell::Request::SharingAccess { path, .. } => path.display().to_string(),
         shell::Request::PropertiesMany { paths } | shell::Request::Share { paths } => {
             summary(paths)

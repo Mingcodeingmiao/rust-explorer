@@ -550,14 +550,32 @@ impl Settings {
         s
     }
     pub fn save(&self) {
-        let path = Self::path();
-        if let Some(p) = path.parent() {
-            let _ = std::fs::create_dir_all(p);
+        if let Err(error) = self.save_checked() {
+            eprintln!("Could not save settings: {error}");
         }
-        if let Ok(json) = serde_json::to_vec_pretty(self) {
-            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(tmp, path);
+    }
+    fn save_checked(&self) -> std::io::Result<()> {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_vec_pretty(self)?;
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&tmp, json)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match std::fs::rename(&tmp, &path) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(error);
+                }
             }
         }
     }
@@ -566,7 +584,15 @@ impl Settings {
             let (tx, rx) = mpsc::channel::<SettingsWrite>();
             std::thread::spawn(move || {
                 let mut pending = Vec::new();
-                while let Ok(first) = rx.recv() {
+                loop {
+                    let first = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                        Ok(first) => first,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            Self::write_changes(&mut pending);
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     for request in std::iter::once(first).chain(rx.try_iter()) {
                         match request {
                             SettingsWrite::Change(change) => pending.push(change),
@@ -614,10 +640,13 @@ impl Settings {
             }
         };
         let mut settings = Self::load();
-        for change in pending.drain(..) {
+        for change in pending.iter() {
             settings.merge_changes(&change.0, &change.1);
         }
-        settings.save();
+        match settings.save_checked() {
+            Ok(()) => pending.clear(),
+            Err(error) => eprintln!("Settings changes retained for retry: {error}"),
+        }
     }
 
     pub fn flush_pending_saves() {

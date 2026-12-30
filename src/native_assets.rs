@@ -378,13 +378,13 @@ fn clear_cache_at(root: &Path) -> Result<(usize, usize)> {
         root.join(LEGACY_THUMBNAIL_DIR),
         root.join(ICON_DIR),
     ] {
-        let _ = std::fs::remove_file(folder.join("last-maintenance"));
         let Ok(metadata) = std::fs::symlink_metadata(&folder) else {
             continue;
         };
         if metadata.file_attributes() & 0x400 != 0 || !metadata.is_dir() {
             continue;
         }
+        let _ = std::fs::remove_file(folder.join("last-maintenance"));
         for entry in std::fs::read_dir(&folder)? {
             let Ok(entry) = entry else {
                 failed += 1;
