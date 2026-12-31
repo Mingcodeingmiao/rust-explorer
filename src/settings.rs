@@ -10,6 +10,93 @@ mod interaction_defaults_tests {
     use crate::fs::Sort;
 
     #[test]
+    fn malformed_settings_are_never_overwritten_by_pending_changes() {
+        let directory = std::env::temp_dir().join(format!(
+            "rust-explorer-settings-malformed-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        std::fs::write(&path, b"{oops").unwrap();
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.sync_file_favorites = true;
+        let mut pending = vec![Box::new((before, after))];
+        assert!(Settings::write_changes_to(&mut pending, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{oops");
+        assert_eq!(pending.len(), 1);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_extension("lock")).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn local_favorites_follow_renames_and_directory_moves() {
+        use std::path::PathBuf;
+        let tree = PathBuf::from(r"C:\old");
+        let renamed = PathBuf::from(r"C:\renamed");
+        let destination = PathBuf::from(r"D:\destination").join("old");
+        let root_file = tree.join("report.txt");
+        let report = renamed.join("report (2).txt");
+        let nested = tree.join("sub").join("file.txt");
+        let moved_nested = destination.join("sub").join("file.txt");
+        let unchanged = PathBuf::from(r"C:\older").join("unrelated.txt");
+        let mut settings = Settings {
+            file_favorites: vec![root_file.clone(), nested, unchanged.clone()],
+            ..Settings::default()
+        };
+        assert!(settings.relocate_file_favorites(&[
+            (tree.clone(), destination.clone()),
+            (root_file.clone(), report.clone())
+        ]));
+        assert_eq!(
+            settings.file_favorites,
+            [report.clone(), moved_nested, unchanged]
+        );
+        assert!(settings.relocate_file_favorites(&[(report, root_file)]));
+        assert!(!settings.relocate_file_favorites(&[]));
+    }
+
+    #[test]
+    fn favorite_sync_is_backward_compatible_and_persists_independently() {
+        let before: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!before.sync_file_favorites);
+        let mut changed = before.clone();
+        changed.sync_file_favorites = true;
+        let mut saved = before.clone();
+        saved.merge_changes(&before, &changed);
+        assert!(!saved.listing_requires_reload(&before));
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(restored.sync_file_favorites);
+    }
+
+    #[test]
+    fn failed_write_keeps_changes_for_a_successful_retry() {
+        let directory = std::env::temp_dir().join(format!(
+            "rust-explorer-settings-retry-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let lock_path = path.with_extension("lock");
+        std::fs::create_dir(&lock_path).unwrap();
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.compact = !before.compact;
+        let mut pending = vec![Box::new((before, after.clone()))];
+        assert!(Settings::write_changes_to(&mut pending, &path).is_err());
+        assert_eq!(pending.len(), 1);
+        std::fs::remove_dir(&lock_path).unwrap();
+        Settings::write_changes_to(&mut pending, &path).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(Settings::load_from(&path).compact, after.compact);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(lock_path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
     fn stale_window_edits_preserve_other_changes_and_favorites() {
         use std::path::PathBuf;
         let base = Settings::default();
@@ -218,7 +305,7 @@ impl From<StoredFolderView> for FolderView {
 
 enum SettingsWrite {
     Change(Box<(Settings, Settings)>),
-    Flush(mpsc::Sender<()>),
+    Flush(mpsc::Sender<std::io::Result<()>>),
 }
 static SETTINGS_WRITER: OnceLock<mpsc::Sender<SettingsWrite>> = OnceLock::new();
 
@@ -268,6 +355,7 @@ pub struct Settings {
     #[serde(alias = "shift_new_tab")]
     pub shift_open_tab: bool,
     pub quick_access_new_tab: bool,
+    pub sync_file_favorites: bool,
     pub new_tab_this_pc: bool,
     // A missing field in saved 0.9.0 settings keeps the previous checkbox behavior.
     #[serde(default)]
@@ -327,6 +415,7 @@ impl Default for Settings {
             confirm_recycle_delete: false,
             shift_open_tab: false,
             quick_access_new_tab: false,
+            sync_file_favorites: false,
             new_tab_this_pc: false,
             new_tab_page: Some(NewTabPage::QuickAccess),
             focus_existing_tab: false,
@@ -412,6 +501,7 @@ impl Settings {
             confirm_recycle_delete,
             shift_open_tab,
             quick_access_new_tab,
+            sync_file_favorites,
             new_tab_this_pc,
             new_tab_page,
             focus_existing_tab,
@@ -492,6 +582,41 @@ impl Settings {
             &after.file_favorites,
         );
     }
+    /// Apply confirmed Shell destinations, including files inside a moved folder.
+    pub fn relocate_file_favorites(&mut self, relocations: &[(PathBuf, PathBuf)]) -> bool {
+        use crate::quick_access::same_path;
+        let mut changed = false;
+        for favorite in &mut self.file_favorites {
+            // Use the most specific source if a batch includes an ancestor.
+            let replacement = relocations
+                .iter()
+                .filter_map(|(source, target)| {
+                    if !source.is_absolute() || !target.is_absolute() {
+                        return None;
+                    }
+                    let ancestor = favorite.ancestors().find(|path| same_path(path, source))?;
+                    let relative = favorite.strip_prefix(ancestor).ok()?;
+                    let destination = if relative.as_os_str().is_empty() {
+                        target.clone()
+                    } else {
+                        target.join(relative)
+                    };
+                    Some((relative.components().count(), destination))
+                })
+                .min_by_key(|(depth, _)| *depth)
+                .map(|(_, path)| path);
+            if let Some(path) = replacement.filter(|path| path != favorite) {
+                *favorite = path;
+                changed = true;
+            }
+        }
+        if changed {
+            let mut seen = std::collections::HashSet::new();
+            self.file_favorites.retain(|path| seen.insert(path.clone()));
+        }
+        changed
+    }
+
     /// UI preferences should not re-enumerate a potentially slow network folder.
     pub fn listing_requires_reload(&self, previous: &Self) -> bool {
         self.hidden != previous.hidden
@@ -510,10 +635,23 @@ impl Settings {
         Self::path().is_file()
     }
     pub fn load() -> Self {
-        let mut s: Self = std::fs::read(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_slice(&s).ok())
-            .unwrap_or_default();
+        Self::load_from(&Self::path())
+    }
+
+    fn load_from(path: &std::path::Path) -> Self {
+        Self::read_for_merge(path).unwrap_or_default().normalized()
+    }
+
+    fn read_for_merge(path: &std::path::Path) -> std::io::Result<Self> {
+        match std::fs::read(path) {
+            Ok(data) => Ok(serde_json::from_slice(&data)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn normalized(mut self) -> Self {
+        let s = &mut self;
         if !["home", "this-pc", "quick-access"].contains(&s.startup_page.as_str()) {
             s.startup_page = "home".into();
         }
@@ -547,7 +685,7 @@ impl Settings {
         if !["name", "kind", "total", "free"].contains(&s.volume_sort.as_str()) {
             s.volume_sort = "name".into();
         }
-        s
+        self
     }
     pub fn save(&self) {
         if let Err(error) = self.save_checked() {
@@ -555,7 +693,10 @@ impl Settings {
         }
     }
     fn save_checked(&self) -> std::io::Result<()> {
-        let path = Self::path();
+        self.save_to(&Self::path())
+    }
+
+    fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -564,7 +705,7 @@ impl Settings {
         std::fs::write(&tmp, json)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
-            match std::fs::rename(&tmp, &path) {
+            match std::fs::rename(&tmp, path) {
                 Ok(()) => return Ok(()),
                 Err(error)
                     if matches!(error.raw_os_error(), Some(5 | 32 | 33))
@@ -588,7 +729,9 @@ impl Settings {
                     let first = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
                         Ok(first) => first,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            Self::write_changes(&mut pending);
+                            if let Err(error) = Self::write_changes(&mut pending) {
+                                eprintln!("Settings changes retained for retry: {error}");
+                            }
                             continue;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -597,12 +740,13 @@ impl Settings {
                         match request {
                             SettingsWrite::Change(change) => pending.push(change),
                             SettingsWrite::Flush(done) => {
-                                Self::write_changes(&mut pending);
-                                let _ = done.send(());
+                                let _ = done.send(Self::write_changes(&mut pending));
                             }
                         }
                     }
-                    Self::write_changes(&mut pending);
+                    if let Err(error) = Self::write_changes(&mut pending) {
+                        eprintln!("Settings changes retained for retry: {error}");
+                    }
                 }
             });
             tx
@@ -610,15 +754,22 @@ impl Settings {
         let _ = sender.send(SettingsWrite::Change(Box::new((before, self.clone()))));
     }
 
-    fn write_changes(pending: &mut Vec<Box<(Self, Self)>>) {
+    fn write_changes(pending: &mut Vec<Box<(Self, Self)>>) -> std::io::Result<()> {
+        Self::write_changes_to(pending, &Self::path())
+    }
+
+    fn write_changes_to(
+        pending: &mut Vec<Box<(Self, Self)>>,
+        path: &std::path::Path,
+    ) -> std::io::Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
         use std::time::{Duration, Instant};
         if pending.is_empty() {
-            return;
+            return Ok(());
         }
-        let lock_path = Self::path().with_extension("lock");
+        let lock_path = path.with_extension("lock");
         if let Some(parent) = lock_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
         let deadline = Instant::now() + Duration::from_secs(2);
         let _lock = loop {
@@ -633,29 +784,28 @@ impl Settings {
                 Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(15));
                 }
-                Err(error) => {
-                    eprintln!("Could not lock Rust Explorer settings: {error}");
-                    return;
-                }
+                Err(error) => return Err(error),
             }
         };
-        let mut settings = Self::load();
+        let mut settings = Self::read_for_merge(path)?.normalized();
         for change in pending.iter() {
             settings.merge_changes(&change.0, &change.1);
         }
-        match settings.save_checked() {
-            Ok(()) => pending.clear(),
-            Err(error) => eprintln!("Settings changes retained for retry: {error}"),
-        }
+        settings.save_to(path)?;
+        pending.clear();
+        Ok(())
     }
 
-    pub fn flush_pending_saves() {
-        if let Some(writer) = SETTINGS_WRITER.get() {
-            let (done, flushed) = mpsc::channel();
-            if writer.send(SettingsWrite::Flush(done)).is_ok() {
-                let _ = flushed.recv();
-            }
-        }
+    pub fn flush_pending_saves() -> std::io::Result<()> {
+        let Some(writer) = SETTINGS_WRITER.get() else {
+            return Ok(());
+        };
+        let (done, flushed) = mpsc::channel();
+        let stopped = |_| std::io::Error::other("Settings writer stopped");
+        writer.send(SettingsWrite::Flush(done)).map_err(stopped)?;
+        flushed
+            .recv()
+            .map_err(|_| std::io::Error::other("Settings writer stopped"))?
     }
 }
 

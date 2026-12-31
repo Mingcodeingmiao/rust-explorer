@@ -62,10 +62,23 @@ fn main() {
             );
             Ok(())
         })(),
-        Some("--quick-access") => rust_explorer::quick_access::snapshot().and_then(|items| {
-            println!("{}", serde_json::to_string(&items)?);
+        Some("--file-favorite-server") => rust_explorer::quick_access::serve_favorites(),
+        Some("--file-favorite") => (|| -> anyhow::Result<()> {
+            let (path, pinned): (std::path::PathBuf, bool) =
+                serde_json::from_str(args.get(2).context("Missing favorite request")?)?;
+            rust_explorer::quick_access::set_file_favorite(&path, pinned)?;
+            println!("true");
             Ok(())
-        }),
+        })(),
+        Some("--quick-access" | "--quick-access-state") => rust_explorer::quick_access::snapshot()
+            .and_then(|snapshot| {
+                if args[1] == "--quick-access-state" {
+                    println!("{}", serde_json::to_string(&snapshot)?);
+                } else {
+                    println!("{}", serde_json::to_string(&snapshot.items)?);
+                }
+                Ok(())
+            }),
         Some("--file-hint") => (|| -> anyhow::Result<()> {
             let request: rust_explorer::file_hints::FileHintRequest = serde_json::from_str(
                 args.get(2)

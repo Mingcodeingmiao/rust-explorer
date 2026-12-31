@@ -280,13 +280,98 @@ enum Dialog {
     },
 }
 struct Marquee {
+    token: u64,
     origin: Point<Pixels>,
-    current: Point<Pixels>,
+    pointer: Point<Pixels>,
     base: BTreeSet<usize>,
     indices: HashMap<PathBuf, usize>,
+    visited: HashMap<usize, Bounds<Pixels>>,
+    origin_scroll: Point<Pixels>,
+    measured_scroll: Point<Pixels>,
+    wheel_pending: Pixels,
     toggle: bool,
     active: bool,
 }
+const DETAILS_HEADER_HEIGHT: f32 = 34.;
+
+fn clamp_marquee_point(position: Point<Pixels>, area: Bounds<Pixels>) -> Point<Pixels> {
+    point(
+        position.x.clamp(area.left(), area.right()),
+        position.y.clamp(area.top(), area.bottom()),
+    )
+}
+
+fn marquee_edge_step(position: Point<Pixels>, area: Bounds<Pixels>, zoom: f32) -> Pixels {
+    let band = px(24. * zoom).min(area.size.height / 3.);
+    if band <= px(0.) {
+        return px(0.);
+    }
+    let distance = if position.y < area.top() + band {
+        position.y - area.top() - band
+    } else if position.y > area.bottom() - band {
+        position.y - area.bottom() + band
+    } else {
+        px(0.)
+    };
+    distance.clamp(-band, band)
+}
+
+fn marquee_hits(
+    visited: &HashMap<usize, Bounds<Pixels>>,
+    origin: Point<Pixels>,
+    current: Point<Pixels>,
+) -> BTreeSet<usize> {
+    let left = origin.x.min(current.x);
+    let right = origin.x.max(current.x);
+    let top = origin.y.min(current.y);
+    let bottom = origin.y.max(current.y);
+    visited
+        .iter()
+        .filter_map(|(index, bounds)| {
+            (bounds.right() > left
+                && bounds.left() < right
+                && bounds.bottom() > top
+                && bounds.top() < bottom)
+                .then_some(*index)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod marquee_tests {
+    use super::{BTreeSet, HashMap, clamp_marquee_point, marquee_edge_step, marquee_hits};
+    use gpui::{Bounds, point, px, size};
+    #[test]
+    fn pointer_outside_the_list_scrolls_but_the_rectangle_stays_inside() {
+        let area = Bounds::new(point(px(100.), px(80.)), size(px(300.), px(200.)));
+        let above = point(px(150.), px(40.));
+        let below = point(px(150.), px(300.));
+        assert_eq!(clamp_marquee_point(above, area).y, area.top());
+        assert_eq!(clamp_marquee_point(below, area).y, area.bottom());
+        assert_eq!(marquee_edge_step(above, area, 1.), px(-24.));
+        assert_eq!(marquee_edge_step(below, area, 1.), px(24.));
+        assert_eq!(
+            marquee_edge_step(point(px(150.), px(100.)), area, 1.),
+            px(-4.)
+        );
+        assert_eq!(marquee_edge_step(area.center(), area, 1.), px(0.));
+    }
+    #[test]
+    fn scrolling_keeps_items_inside_the_content_rectangle() {
+        let origin = point(px(5.), px(5.));
+        let first = Bounds::new(point(px(10.), px(20.)), size(px(60.), px(20.)));
+        let next = Bounds::new(point(px(10.), px(220.)), size(px(60.), px(20.)));
+        let visited = HashMap::from([(1, first), (2, next)]);
+        let cursor = point(px(50.), px(60.));
+        let scroll = point(px(0.), px(-200.));
+        assert_eq!(
+            marquee_hits(&visited, origin, cursor - scroll),
+            BTreeSet::from([1, 2])
+        );
+        assert_eq!(marquee_hits(&visited, origin, cursor), BTreeSet::from([1]));
+    }
+}
+
 /// A retained row view. The pool is bounded by the viewport, never directory size.
 /// Rebinding replaces every event handler and visual property via the normal renderer.
 struct RecycledRow {
@@ -441,6 +526,7 @@ struct Explorer {
     system_quick_access: Vec<rust_explorer::quick_access::Item>,
     quick_access_tick: Instant,
     quick_access_busy: bool,
+    favorite_revision: u64,
     computer_open: bool,
     computer_name: String,
     computer_name_tick: Instant,
@@ -470,6 +556,7 @@ struct Explorer {
     pending_restore: Option<rust_explorer::fs::HistoryState>,
     /// Scroll row to restore when nothing was selected in the target folder.
     pending_scroll_row: Option<f32>,
+    pending_home_scroll: Option<f32>,
     file_drag: Option<FileDragState>,
     /// Paths owned by the left-button OLE drag. Windows runs that drag in its
     /// own modal loop, so GPUI receives no DragFiles move events; this keeps the
@@ -654,11 +741,17 @@ impl Explorer {
             .into_iter()
             .filter_map(|index| self.entries.get(index).map(|e| (e.path.clone(), index)))
             .collect();
+        let scroll = self.marquee_scroll_offset();
         self.marquee = Some(Marquee {
+            token: self.rename_token,
             origin: event.position,
-            current: event.position,
+            pointer: event.position,
             base: base.clone(),
             indices,
+            visited: HashMap::new(),
+            origin_scroll: scroll,
+            measured_scroll: scroll,
+            wheel_pending: px(0.),
             toggle: event.modifiers.control,
             active: false,
         });
@@ -666,40 +759,85 @@ impl Explorer {
         self.clear_preview();
         cx.notify();
     }
-    fn update_marquee(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let area = if self.is_home() {
-            self.home_scroll.bounds()
+    fn marquee_scroll_offset(&self) -> Point<Pixels> {
+        if self.is_home() {
+            return self.home_scroll.offset();
+        }
+        let y = if self.high_performance_active() {
+            px(-self.high_performance_row.get().floor()
+                * self.high_performance_row_height()
+                * self.zoom)
         } else {
-            self.content_scroll.bounds()
+            self.list_scroll.scroll_px_offset_for_scrollbar().y
         };
+        point(self.content_scroll.offset().x, y)
+    }
+    fn marquee_viewport(&self) -> Bounds<Pixels> {
+        if self.is_home() {
+            return self.home_scroll.bounds();
+        }
+        let mut area = self.content_scroll.bounds();
+        if self.view == ViewMode::Details {
+            let header = px(DETAILS_HEADER_HEIGHT * self.zoom).min(area.size.height);
+            area.origin.y += header;
+            area.size.height -= header;
+        }
+        area
+    }
+
+    fn scroll_marquee(&self, step: Pixels) -> bool {
+        if step == px(0.) {
+            return false;
+        }
+        if self.is_home() {
+            let offset = self.home_scroll.offset();
+            let next = (offset.y - step).clamp(-self.home_scroll.max_offset().height, px(0.));
+            if next == offset.y {
+                return false;
+            }
+            self.home_scroll.set_offset(point(offset.x, next));
+            return true;
+        }
+        if self.high_performance_active() {
+            let previous = self.high_performance_row.get();
+            self.scroll_high_performance_by(f32::from(step));
+            return previous != self.high_performance_row.get();
+        }
+        let current = -self.list_scroll.scroll_px_offset_for_scrollbar().y;
+        let limit = self
+            .list_scroll
+            .max_offset_for_scrollbar()
+            .height
+            .max(current);
+        let next = (current + step).clamp(px(0.), limit);
+        self.list_scroll.scroll_by(next - current);
+        next != current
+    }
+
+    fn update_marquee(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let scroll = self.marquee_scroll_offset();
+        let area = self.marquee_viewport();
         let Some(drag) = &mut self.marquee else {
             return;
         };
-        drag.current = point(
-            position.x.clamp(area.left(), area.right()),
-            position.y.clamp(area.top(), area.bottom()),
-        );
-        if !drag.active && (drag.current - drag.origin).magnitude() < 3. {
+        drag.pointer = position;
+        drag.measured_scroll = scroll;
+        let origin = drag.origin - drag.origin_scroll;
+        let current = clamp_marquee_point(position, area) - scroll;
+        if !drag.active && (current - origin).magnitude() < 3. {
             return;
         }
         drag.active = true;
-        let left = drag.origin.x.min(drag.current.x);
-        let right = drag.origin.x.max(drag.current.x);
-        let top = drag.origin.y.min(drag.current.y);
-        let bottom = drag.origin.y.max(drag.current.y);
-        let hit: BTreeSet<_> = self
-            .file_drop_bounds
-            .borrow()
-            .iter()
-            .filter(|(_, bounds, _)| {
-                bounds.right() > left
-                    && bounds.left() < right
-                    && bounds.bottom() > top
-                    && bounds.top() < bottom
-                    && bounds.intersects(&area)
-            })
-            .filter_map(|(path, _, _)| drag.indices.get(path).copied())
-            .collect();
+        for (path, bounds, _) in self.file_drop_bounds.borrow().iter() {
+            if bounds.intersects(&area)
+                && let Some(index) = drag.indices.get(path)
+            {
+                let mut content_bounds = *bounds;
+                content_bounds.origin = content_bounds.origin - scroll;
+                drag.visited.insert(*index, content_bounds);
+            }
+        }
+        let hit = marquee_hits(&drag.visited, origin, current);
         let selected = if drag.toggle {
             drag.base.symmetric_difference(&hit).copied().collect()
         } else {
@@ -708,7 +846,6 @@ impl Explorer {
         if self.selected != selected {
             self.selected = selected;
             self.keyboard_cursor = None;
-            cx.notify();
         }
         cx.notify();
     }
@@ -763,8 +900,7 @@ impl Explorer {
             .unwrap_or_else(|| match settings.startup_page.as_str() {
                 "this-pc" => PathBuf::from("::ThisPC"),
                 "quick-access" => PathBuf::from("::QuickAccess"),
-                _ => shell::known_folder(&windows::Win32::UI::Shell::FOLDERID_Profile)
-                    .unwrap_or_else(|| PathBuf::from("C:\\")),
+                _ => PathBuf::from("::Home"),
             });
         let address = cx.new(|cx| {
             TextInput::new(
@@ -1024,6 +1160,23 @@ impl Explorer {
             snapshot.enqueue_changes(settings_before_startup);
             cx.set_global(SharedSettings(snapshot));
         }
+        subscriptions.push(cx.observe_global::<SharedSettings>(|v, cx| {
+            let shared = &cx.global::<SharedSettings>().0;
+            let sync = shared.sync_file_favorites;
+            if v.settings.sync_file_favorites == sync
+                && v.settings.file_favorites == shared.file_favorites
+            {
+                return;
+            }
+            v.settings.sync_file_favorites = sync;
+            v.saved_settings.sync_file_favorites = sync;
+            v.settings.file_favorites = shared.file_favorites.clone();
+            v.saved_settings.file_favorites = shared.file_favorites.clone();
+            if v.dir() == std::path::Path::new("::Home") {
+                v.sync_computer_entries();
+            }
+            cx.notify();
+        }));
         let ListingPresentation {
             view,
             sort,
@@ -1146,6 +1299,7 @@ impl Explorer {
             system_quick_access: vec![],
             quick_access_tick: Instant::now() - Duration::from_secs(30),
             quick_access_busy: false,
+            favorite_revision: 0,
             computer_open: true,
             computer_name: navigation::computer_name(),
             computer_name_tick: Instant::now() - Duration::from_secs(60),
@@ -1182,6 +1336,7 @@ impl Explorer {
             ctrl_open_selection: None,
             pending_restore: None,
             pending_scroll_row: None,
+            pending_home_scroll: None,
             file_drag: None,
             native_file_drag: None,
             right_file_drag: None,
@@ -1622,6 +1777,14 @@ impl Explorer {
         true
     }
     fn navigate(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.navigate_with_state(path, None, cx);
+    }
+    fn navigate_with_state(
+        &mut self,
+        path: PathBuf,
+        restore: Option<rust_explorer::fs::HistoryState>,
+        cx: &mut Context<Self>,
+    ) {
         if path == std::path::Path::new(navigation::CONTROL_PANEL) {
             // The Control Panel's items are Shell virtual folders this app cannot
             // operate on, so the address is handed to Windows instead of listed.
@@ -1643,8 +1806,9 @@ impl Explorer {
         {
             self.apply_listing_defaults(&path, cx);
         }
-        self.pending_restore = None;
+        self.pending_restore = restore;
         self.pending_scroll_row = None;
+        self.pending_home_scroll = None;
         self.tabs[self.active].history.push(path);
         if self.settings.expand_current {
             self.expand_to_current(cx);
@@ -1799,6 +1963,7 @@ impl Explorer {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.marquee = None;
         self.collect_directory_changes();
         rust_explorer::file_tip::hide_current();
         let tab_id = self.tabs[self.active].id;
@@ -1911,16 +2076,21 @@ impl Explorer {
             return;
         }
         let query = self.tabs[self.active].query.clone();
-        if navigation::is_app_virtual(&path) && query.trim().is_empty() {
-            // The virtual pages are built synchronously and have no listing to
-            // restore into; drop any pending history state so a later refresh
-            // cannot apply it to the wrong folder.
-            self.pending_restore = None;
+        if navigation::is_app_virtual(&path)
+            && (query.trim().is_empty() || path == PathBuf::from("::Home"))
+        {
+            let virtual_scroll = self.pending_restore.as_ref().map(|state| state.row);
             self.pending_scroll_row = None;
             self.loading = false;
             self.watcher = None;
             self.sync_computer_entries();
-            if path == PathBuf::from("::QuickAccess") {
+            self.restore_listing_state();
+            self.pending_scroll_row = None;
+            self.reveal_scroll = None;
+            if let Some(offset) = virtual_scroll {
+                self.pending_home_scroll = Some(offset);
+            }
+            if navigation::is_quick_access_page(&path) {
                 self.quick_access_tick = Instant::now() - Duration::from_secs(30);
                 self.refresh_quick_access(cx);
                 cx.notify();
@@ -2013,9 +2183,9 @@ impl Explorer {
                     let shown = result.entries.len();
                     let engine = rust_explorer::i18n::text(&result.engine);
                     let status = if result.truncated || result.total as usize > shown {
-                        rust_explorer::trf!("{engine} ? ?????????? {shown} ?")
+                        rust_explorer::trf!("{engine} · 结果已截断，仅显示前 {shown} 项")
                     } else {
-                        rust_explorer::trf!("{} ? {} ???{}", engine, result.total, "")
+                        rust_explorer::trf!("{} · {} 个结果{}", engine, result.total, "")
                     };
                     (result.entries, status)
                 };
@@ -2925,6 +3095,14 @@ impl Explorer {
                     false
                 };
                 if let Some(response) = history {
+                    if !response.relocations.is_empty() {
+                        let saved = cx.global::<SharedSettings>().0.file_favorites.clone();
+                        this.saved_settings.file_favorites = saved.clone();
+                        this.settings.file_favorites = saved;
+                        if this.settings.relocate_file_favorites(&response.relocations) {
+                            this.save_settings(cx);
+                        }
+                    }
                     let replay_rename = undo_after_rename
                         && response.renamed.is_some()
                         && response.error.is_none()
@@ -3261,7 +3439,7 @@ impl Explorer {
             if self.selected.is_empty() {
                 if rust_explorer::shell_folder::is_recycle_bin_path(&self.dir()) {
                     "recycle-background-menu"
-                } else if self.dir() == PathBuf::from("::QuickAccess") {
+                } else if navigation::is_quick_access_page(&self.dir()) {
                     "quick-background-menu"
                 } else if navigation::is_app_virtual(&self.dir()) {
                     "computer-menu"
@@ -4350,6 +4528,9 @@ impl Explorer {
     }
     /// First visible row, in row units, for the current view.
     fn scroll_row(&self) -> f32 {
+        if self.is_home() {
+            return -f32::from(self.home_scroll.offset().y);
+        }
         if self.high_performance_active() {
             self.high_performance_row.get()
         } else {
@@ -4403,17 +4584,26 @@ impl Explorer {
     fn can_go_up(&self) -> bool {
         !navigation::is_app_virtual(&self.dir())
     }
-    /// Selecting the folder that was just left, the way Explorer does after `↑`.
-    fn focus_after_load(&mut self, path: PathBuf) {
-        if navigation::is_app_virtual(&self.dir()) {
+    fn navigate_to_ancestor(
+        &mut self,
+        path: PathBuf,
+        child: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if path == self.dir() {
             return;
         }
-        self.pending_restore = Some(rust_explorer::fs::HistoryState {
-            row: 0.,
-            focus: Some(path.clone()),
-            selection: vec![path],
-        });
-        self.pending_scroll_row = None;
+        let restore = self.tabs[self.active]
+            .history
+            .state_for_path(&path)
+            .or_else(|| {
+                child.map(|child| rust_explorer::fs::HistoryState {
+                    row: 0.,
+                    focus: Some(child.clone()),
+                    selection: vec![child],
+                })
+            });
+        self.navigate_with_state(path, restore, cx);
     }
     /// The folder on the way to the current directory that sits directly under
     /// `target`. Navigating to an ancestor (breadcrumb click, `↑`) selects it,
@@ -4444,7 +4634,7 @@ impl Explorer {
         if rust_explorer::network::is_server_root(&path) {
             // A `\\server` root sits under Network. Its `parent()` is the
             // root-only `\`, which is not a location.
-            self.navigate(PathBuf::from("::Network"), cx);
+            self.navigate_to_ancestor(PathBuf::from("::Network"), None, cx);
             return;
         }
         // `Path::parent` stops at the share prefix, so a share root has to name
@@ -4453,17 +4643,14 @@ impl Explorer {
         if rust_explorer::network::is_share_root(&path)
             && let Some(server) = rust_explorer::network::server_root(&path)
         {
-            let share = path.clone();
-            self.navigate(server, cx);
-            self.focus_after_load(share);
+            self.navigate_to_ancestor(server, Some(path), cx);
             return;
         }
         if navigation::is_shell_folder(&path) {
             if let Some(parent) =
                 rust_explorer::shell_folder::parent_from_chain(&path, &self.shell_chain)
             {
-                self.navigate(parent, cx);
-                self.focus_after_load(path);
+                self.navigate_to_ancestor(parent, Some(path), cx);
                 return;
             }
             let generation = self.generation;
@@ -4480,8 +4667,7 @@ impl Explorer {
                     }
                     match result {
                         Ok(parent) => {
-                            v.navigate(parent, cx);
-                            v.focus_after_load(child);
+                            v.navigate_to_ancestor(parent, Some(child), cx);
                         }
                         Err(error) => {
                             v.error = Some(error.to_string());
@@ -4492,13 +4678,13 @@ impl Explorer {
             })
             .detach();
         } else {
-            self.navigate(
+            self.navigate_to_ancestor(
                 path.parent()
                     .map(PathBuf::from)
                     .unwrap_or_else(volumes::computer),
+                Some(path),
                 cx,
             );
-            self.focus_after_load(path);
         }
     }
 
@@ -6094,7 +6280,7 @@ impl Render for Explorer {
             let high_performance = self.high_performance_active();
             let row_height = self.high_performance_row_height();
             let header_height = if self.view == ViewMode::Details {
-                34.
+                DETAILS_HEADER_HEIGHT
             } else {
                 0.
             };
@@ -6514,70 +6700,78 @@ impl Render for Explorer {
                     )
                     .into_any_element(),
             };
-            let element =
-                if self.settings.details_pane || matches!(self.preview, Preview::Message(_)) {
-                    let selected: Vec<_> = self
-                        .selected
-                        .iter()
-                        .filter_map(|i| self.entries.get(*i))
-                        .collect();
-                    let mut data = div()
-                        .id("selected-entry-details")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p_4()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .text_color(rgb(t.muted));
-                    if selected.len() == 1 {
-                        let entry = selected[0];
-                        data = data
-                            .child(visual::entry_icon(
-                                &entry.path,
-                                entry.directory,
-                                entry.link,
-                                t.text,
-                                96.,
-                            ))
-                            .child(
-                                div()
-                                    .text_color(rgb(t.text))
-                                    .whitespace_normal()
-                                    .child(entry.name.clone()),
-                            )
-                            .child(rust_explorer::trf!(
-                                "类型：{}",
-                                rust_explorer::i18n::kind(&entry.kind)
-                            ))
-                            .child(rust_explorer::trf!("大小：{}", self.entry_size_text(entry)))
-                            .child(rust_explorer::trf!("修改日期：{}", entry.date()))
-                            .child(rust_explorer::trf!(
-                                "创建日期：{}",
-                                extras::format_date(entry.created)
-                            ))
-                            .child(
-                                div()
-                                    .whitespace_normal()
-                                    .child(entry.path.display().to_string()),
-                            );
-                    } else {
-                        data = data
-                            .child(rust_explorer::trf!("已选择 {} 个项目", selected.len()))
-                            .child(rust_explorer::trf!(
-                                "文件：{} 个",
-                                selected.iter().filter(|e| !e.directory).count()
-                            ))
-                            .child(rust_explorer::trf!(
-                                "文件夹：{} 个",
-                                selected.iter().filter(|e| e.directory).count()
-                            ));
-                    }
-                    data.into_any_element()
+            let element = if self.settings.details_pane
+                || matches!(self.preview, Preview::Message(_))
+            {
+                let selected: Vec<_> = self
+                    .selected
+                    .iter()
+                    .filter_map(|i| self.entries.get(*i))
+                    .collect();
+                let mut data = div()
+                    .id("selected-entry-details")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .text_color(rgb(t.muted));
+                if selected.len() == 1 {
+                    let entry = selected[0];
+                    data = data
+                        .child(visual::entry_icon(
+                            &entry.path,
+                            entry.directory,
+                            entry.link,
+                            t.text,
+                            96.,
+                        ))
+                        .child(
+                            div()
+                                .text_color(rgb(t.text))
+                                .whitespace_normal()
+                                .child(entry.name.clone()),
+                        )
+                        .child(rust_explorer::trf!(
+                            "类型：{}",
+                            rust_explorer::i18n::kind(&entry.kind)
+                        ))
+                        .when(!navigation::is_quick_access_page(&self.dir()), |d| {
+                            d.child(rust_explorer::trf!("大小：{}", self.entry_size_text(entry)))
+                                .child(rust_explorer::trf!("修改日期：{}", entry.date()))
+                                .child(rust_explorer::trf!(
+                                    "创建日期：{}",
+                                    extras::format_date(entry.created)
+                                ))
+                        })
+                        .child(
+                            div()
+                                .whitespace_normal()
+                                .child(entry.path.display().to_string()),
+                        );
+                } else if selected.is_empty() && self.dir() == PathBuf::from("::Home") {
+                    data = data
+                        .child(visual::icon_sized("home", t.text, 64.))
+                        .child(rust_explorer::i18n::text("主文件夹"))
+                        .child(rust_explorer::trf!("{} 个项目", self.entries.len()));
                 } else {
-                    element
-                };
+                    data = data
+                        .child(rust_explorer::trf!("已选择 {} 个项目", selected.len()))
+                        .child(rust_explorer::trf!(
+                            "文件：{} 个",
+                            selected.iter().filter(|e| !e.directory).count()
+                        ))
+                        .child(rust_explorer::trf!(
+                            "文件夹：{} 个",
+                            selected.iter().filter(|e| e.directory).count()
+                        ));
+                }
+                data.into_any_element()
+            } else {
+                element
+            };
             pane = pane.child(element);
             body = body.child(pane);
         }
@@ -6986,18 +7180,114 @@ impl Render for Explorer {
         if self.popup.is_some() {
             root = root.child(self.render_popup(window, cx));
         }
-        if let Some(drag) = self.marquee.as_ref().filter(|drag| drag.active) {
+        if let Some(offset) = self.pending_home_scroll.take().filter(|_| self.is_home()) {
+            let scroll = self.home_scroll.clone();
+            let view = cx.entity().downgrade();
+            let generation = self.generation;
             root = root.child(
-                div()
-                    .absolute()
-                    .left(drag.origin.x.min(drag.current.x))
-                    .top(drag.origin.y.min(drag.current.y))
-                    .w((drag.current.x - drag.origin.x).abs())
-                    .h((drag.current.y - drag.origin.y).abs())
-                    .border_1()
-                    .border_color(rgb(t.accent))
-                    .bg(rgba(if t.dark { 0x76b9ed30 } else { 0x0078d430 })),
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, cx| {
+                        window.defer(cx, move |_, cx| {
+                            let _ = view.update(cx, |v, cx| {
+                                if v.generation == generation {
+                                    let y = px(-offset).clamp(-scroll.max_offset().height, px(0.));
+                                    scroll.set_offset(point(scroll.offset().x, y));
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
             );
+        }
+        if let Some(drag) = self.marquee.as_ref() {
+            let scroll = self.marquee_scroll_offset();
+            let view = cx.entity().downgrade();
+            let token = drag.token;
+            root = root.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, cx| {
+                        let wheel_view = view.clone();
+                        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            let _ = wheel_view.update(cx, |v, cx| {
+                                let area = v.marquee_viewport();
+                                let Some(drag) =
+                                    v.marquee.as_mut().filter(|drag| drag.token == token)
+                                else {
+                                    return;
+                                };
+                                if !drag.active && !area.contains(&event.position) {
+                                    return;
+                                }
+                                drag.wheel_pending -= event.delta.pixel_delta(px(40.)).y;
+                                cx.stop_propagation();
+                                cx.notify();
+                            });
+                        });
+                        // Sample row bounds after layout. Limit each wheel step so two
+                        // consecutive viewports overlap, even if wheel events were batched.
+                        window.defer(cx, move |_, cx| {
+                            let _ = view.update(cx, |v, cx| {
+                                let area = v.marquee_viewport();
+                                let Some(drag) =
+                                    v.marquee.as_mut().filter(|drag| drag.token == token)
+                                else {
+                                    return;
+                                };
+                                let pointer = drag.pointer;
+                                let measured_scroll = drag.measured_scroll;
+                                let limit = area.size.height / 2.;
+                                let wheel = drag.wheel_pending.clamp(-limit, limit);
+                                drag.wheel_pending -= wheel;
+                                if v.marquee_scroll_offset() != measured_scroll {
+                                    v.update_marquee(pointer, cx);
+                                }
+                                if v.scroll_marquee(wheel) {
+                                    cx.notify();
+                                    return;
+                                }
+                                if let Some(drag) = v.marquee.as_mut() {
+                                    if wheel != px(0.) {
+                                        drag.wheel_pending = px(0.);
+                                    }
+                                    if drag.active
+                                        && v.scroll_marquee(marquee_edge_step(
+                                            pointer, area, v.zoom,
+                                        ))
+                                    {
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+            if drag.active {
+                let area = self.marquee_viewport();
+                let origin = clamp_marquee_point(drag.origin - drag.origin_scroll + scroll, area);
+                let cursor = clamp_marquee_point(drag.pointer, area);
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(origin.x.min(cursor.x))
+                        .top(origin.y.min(cursor.y))
+                        .w((cursor.x - origin.x).abs())
+                        .h((cursor.y - origin.y).abs())
+                        .border_1()
+                        .border_color(rgb(t.accent))
+                        .bg(rgba(if t.dark { 0x76b9ed30 } else { 0x0078d430 })),
+                );
+            }
         }
         if self.options.is_some() && !matches!(self.dialog, Some(Dialog::ThumbnailCache)) {
             root = root.child(self.render_options(cx));
@@ -7222,5 +7512,26 @@ pub fn run(launch: Option<rust_explorer::launch_request::LaunchRequest>) {
                 .expect(rust_explorer::i18n::text("无法创建窗口"));
             cx.activate(true);
         });
-    Settings::flush_pending_saves();
+    while let Err(error) = Settings::flush_pending_saves() {
+        use windows::{
+            Win32::UI::WindowsAndMessaging::{IDRETRY, MB_ICONERROR, MB_RETRYCANCEL, MessageBoxW},
+            core::{PCWSTR, w},
+        };
+        let message = format!(
+            "{}\n\n{error}",
+            rust_explorer::i18n::text("无法保存设置。请选择重试，或取消并放弃尚未保存的设置。")
+        );
+        let message: Vec<u16> = message.encode_utf16().chain([0]).collect();
+        if unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(message.as_ptr()),
+                w!("Rust Explorer"),
+                MB_RETRYCANCEL | MB_ICONERROR,
+            )
+        } != IDRETRY
+        {
+            break;
+        }
+    }
 }
