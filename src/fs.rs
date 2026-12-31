@@ -553,6 +553,13 @@ impl History {
     pub fn current(&self) -> &Path {
         &self.paths[self.index]
     }
+    pub fn state_for_path(&self, path: &Path) -> Option<HistoryState> {
+        (0..self.index).rev().find_map(|index| {
+            (self.paths[index] == path)
+                .then(|| self.states[index].clone())
+                .flatten()
+        })
+    }
     pub fn push(&mut self, path: PathBuf) {
         if self.current() == path {
             return;
@@ -902,6 +909,30 @@ mod tests {
         assert_eq!(h.state(), Some(state));
         assert!(h.back());
         assert_eq!(h.state().unwrap().row, 3.);
+    }
+    #[test]
+    fn ancestor_navigation_can_reuse_the_latest_saved_view() {
+        let parent = PathBuf::from(r"C:\parent");
+        let child = parent.join("child");
+        let selected = parent.join("selected.txt");
+        let mut history = History::new(parent.clone());
+        let original = HistoryState {
+            row: 17.5,
+            focus: Some(selected.clone()),
+            selection: vec![selected],
+        };
+        history.remember(original.clone());
+        history.push(child.clone());
+        assert_eq!(history.state_for_path(&parent), Some(original));
+        history.push(parent.clone());
+        let latest = HistoryState {
+            row: 26.,
+            ..Default::default()
+        };
+        history.remember(latest.clone());
+        history.push(child);
+        assert_eq!(history.state_for_path(&parent), Some(latest));
+        assert_eq!(history.state_for_path(Path::new(r"C:\unvisited")), None);
     }
     #[test]
     fn pushing_a_new_path_after_going_back_drops_the_old_state() {

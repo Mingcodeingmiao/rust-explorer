@@ -771,6 +771,104 @@ impl Explorer {
         self.update_status = rust_explorer::i18n::text("已取消更新操作").into();
         cx.notify();
     }
+    fn change_file_favorite(&mut self, paths: Vec<PathBuf>, pinned: bool, cx: &mut Context<Self>) {
+        if paths.is_empty() || self.busy {
+            return;
+        }
+        if !cx.global::<SharedSettings>().0.sync_file_favorites {
+            let shared = &cx.global::<SharedSettings>().0;
+            self.settings.file_favorites = shared.file_favorites.clone();
+            self.saved_settings.file_favorites = shared.file_favorites.clone();
+            for path in paths.into_iter().filter(|path| path.is_absolute()) {
+                self.settings
+                    .file_favorites
+                    .retain(|existing| !rust_explorer::quick_access::same_path(existing, &path));
+                if pinned {
+                    self.settings.file_favorites.push(path);
+                }
+            }
+            self.save_settings(cx);
+            if self.dir() == std::path::Path::new("::Home") {
+                self.sync_computer_entries();
+            }
+            self.error = None;
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |view, cx| {
+            let mut errors = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let total = paths.len();
+            for (index, path) in paths.into_iter().enumerate() {
+                let target = path.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        rust_explorer::quick_access::change_file_favorite(target, pinned, deadline)
+                    })
+                    .await;
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(error)) => {
+                        errors.push(format!("{}: {error}", path.display()));
+                        continue;
+                    }
+                    Err(error) => {
+                        let remaining = total - index - 1;
+                        errors.push(format!("{}: {error:#}", path.display()));
+                        if remaining != 0 {
+                            errors.push(rust_explorer::trf!("其余 {remaining} 个收藏项目未处理"));
+                        }
+                        break;
+                    }
+                }
+                if view
+                    .update(cx, |v, cx| {
+                        v.favorite_revision = v.favorite_revision.wrapping_add(1);
+                        v.system_quick_access.retain(|item| {
+                            !item.file_favorite
+                                || !rust_explorer::quick_access::same_path(&item.path, &path)
+                        });
+                        if pinned {
+                            let name = path
+                                .file_name()
+                                .unwrap_or(path.as_os_str())
+                                .to_string_lossy()
+                                .into_owned();
+                            v.system_quick_access
+                                .push(rust_explorer::quick_access::Item {
+                                    name,
+                                    path,
+                                    pinned: Some(true),
+                                    file_favorite: true,
+                                });
+                        }
+                        if navigation::is_quick_access_page(&v.dir()) {
+                            v.sync_computer_entries();
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = view.update(cx, |v, cx| {
+                v.busy = false;
+                if !errors.is_empty() {
+                    v.error = Some(errors.join("\n"));
+                }
+                v.quick_access_tick = Instant::now() - Duration::from_secs(16);
+                v.refresh_quick_access(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn change_quick_access(&mut self, paths: Vec<PathBuf>, pinned: bool, cx: &mut Context<Self>) {
         if paths.is_empty() || self.busy {
             return;
@@ -834,7 +932,7 @@ impl Explorer {
                 }
                 v.quick_access_tick = Instant::now() - Duration::from_secs(16);
                 v.refresh_quick_access(cx);
-                if v.dir() == PathBuf::from("::QuickAccess") {
+                if navigation::is_quick_access_page(&v.dir()) {
                     v.sync_computer_entries();
                 }
                 v.invalidate_list();
@@ -1074,6 +1172,9 @@ impl Explorer {
                         return;
                     }
                     let _ = weak.update(cx, |v, cx| {
+                        if v.marquee.is_some() {
+                            return;
+                        }
                         if v.high_performance_active() && !e.modifiers.control && !e.modifiers.shift
                         {
                             let delta = e.delta.pixel_delta(px(40.));
@@ -2066,10 +2167,7 @@ impl Explorer {
                         // Clicking an ancestor selects the folder we came from,
                         // like the ↑ button and Explorer's breadcrumbs.
                         let child = v.child_towards_current(&path);
-                        v.navigate(path.clone(), cx);
-                        if let Some(child) = child {
-                            v.focus_after_load(child);
-                        }
+                        v.navigate_to_ancestor(path.clone(), child, cx);
                     })),
             );
             if index + 1 == n {
@@ -2123,6 +2221,8 @@ impl Explorer {
         cx.global_mut::<SharedSettings>().0 = settings;
     }
     pub(super) fn rebuild_rows(&mut self) {
+        // The gesture records row indices and geometry from this layout.
+        self.marquee = None;
         shell::menu_trace(format!(
             "view: rebuild_rows dir={:?} view={:?} group={:?} entries={} width={} zoom={}",
             self.dir(),
@@ -2571,6 +2671,7 @@ impl Explorer {
         self.rebuild_rows();
     }
     fn sort_listing(&mut self) {
+        self.marquee = None;
         let column = self.sort;
         let descending = self.descending;
         let selected: std::collections::HashSet<_> = self
@@ -3213,7 +3314,7 @@ impl Explorer {
         let widths = self.column_widths(available);
         let total: f32 = widths.iter().map(|(_, w)| *w).sum();
         let mut row = div()
-            .h(ui(34.))
+            .h(ui(super::DETAILS_HEADER_HEIGHT))
             .w(ui(total))
             .flex_shrink_0()
             .flex()
@@ -4684,6 +4785,18 @@ impl Explorer {
                         MenuItem::new("file-terminal", rust_explorer::i18n::text("在终端中打开")),
                     );
                 }
+                if !self.selected.is_empty()
+                    && self.selected.iter().all(|index| {
+                        self.entries
+                            .get(*index)
+                            .is_some_and(|entry| !entry.directory && entry.path.is_absolute())
+                    })
+                {
+                    items.insert(
+                        1,
+                        MenuItem::new("favorite-add", rust_explorer::i18n::text("添加到收藏夹")),
+                    );
+                }
                 if !folder {
                     items.retain(|item| {
                         !matches!(
@@ -4839,6 +4952,10 @@ impl Explorer {
                     .check(self.settings.show_all_folders),
                 MenuItem::new("nav-expand", rust_explorer::i18n::text("展开到当前文件夹"))
                     .check(self.settings.expand_current),
+            ],
+            "home-favorite-menu" => vec![
+                MenuItem::new("favorite-remove", rust_explorer::i18n::text("从收藏夹移除")),
+                MenuItem::new("nav-properties", rust_explorer::i18n::text("属性")),
             ],
             "quick-menu" | "tree-menu" => {
                 let mut items = vec![
@@ -5897,10 +6014,7 @@ impl Explorer {
             self.nested_submenu = None;
             if let Some(path) = path {
                 let child = self.child_towards_current(&path);
-                self.navigate(path, cx);
-                if let Some(child) = child {
-                    self.focus_after_load(child);
-                }
+                self.navigate_to_ancestor(path, child, cx);
             }
             return;
         }
@@ -5921,10 +6035,7 @@ impl Explorer {
             self.nested_submenu = None;
             if let Some(path) = path {
                 let child = self.child_towards_current(&path);
-                self.navigate(path, cx);
-                if let Some(child) = child {
-                    self.focus_after_load(child);
-                }
+                self.navigate_to_ancestor(path, child, cx);
             }
             return;
         }
@@ -6370,8 +6481,40 @@ impl Explorer {
                     self.run_shell(shell::Request::PropertiesMany { paths }, cx);
                 }
             }
+            "favorite-add" => self.change_file_favorite(self.paths(), true, cx),
+            "favorite-remove" => {
+                if let Some(path) = self.context_target.clone() {
+                    let mut paths: Vec<_> = self
+                        .selected
+                        .iter()
+                        .filter_map(|index| self.entries.get(*index))
+                        .filter(|entry| !entry.directory)
+                        .map(|entry| entry.path.clone())
+                        .collect();
+                    if !paths.contains(&path) {
+                        paths = vec![path];
+                    }
+                    self.change_file_favorite(paths, false, cx);
+                }
+            }
             "pin" => {
-                self.change_quick_access(self.paths(), true, cx);
+                let paths = self.paths();
+                if self.selected.iter().all(|index| {
+                    self.entries
+                        .get(*index)
+                        .is_some_and(|entry| !entry.directory)
+                }) {
+                    self.change_file_favorite(paths, true, cx);
+                } else {
+                    let directories = self
+                        .selected
+                        .iter()
+                        .filter_map(|index| self.entries.get(*index))
+                        .filter(|entry| entry.directory)
+                        .map(|entry| entry.path.clone())
+                        .collect();
+                    self.change_quick_access(directories, true, cx);
+                }
             }
             "options" => {
                 self.options_baseline = cx.global::<SharedSettings>().0.clone();
@@ -6512,6 +6655,8 @@ impl Explorer {
             let remember_changed = settings.remember_views != self.settings.remember_views;
             let default_view_changed =
                 settings.default_folder_view != self.settings.default_folder_view;
+            let favorites_changed =
+                settings.sync_file_favorites != self.settings.sync_file_favorites;
             let reload_listing = reset || settings.listing_requires_reload(&self.settings);
             let warm_menu = settings.full_system_menu && !self.settings.full_system_menu;
             let preview_changed = settings.preview != self.settings.preview;
@@ -6546,7 +6691,11 @@ impl Explorer {
             if reload_listing {
                 self.reload(cx);
             } else {
-                self.rebuild_rows();
+                if favorites_changed && self.dir() == std::path::Path::new("::Home") {
+                    self.sync_computer_entries();
+                } else {
+                    self.rebuild_rows();
+                }
                 self.prefetch_entry_icons();
                 self.sync_thumbnails();
                 if preview_changed {
@@ -7257,6 +7406,31 @@ impl Explorer {
         for (id, label, checked) in options {
             body = body.child(self.setting_row(id, label, checked, cx));
         }
+        if self.options_page == 0 {
+            body = body
+                .child(self.setting_row(
+                    "sync-file-favorites",
+                    rust_explorer::i18n::text("与 Windows 资源管理器同步收藏夹"),
+                    settings.sync_file_favorites,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .whitespace_normal()
+                        .text_color(rgb(t.muted))
+                        .child(rust_explorer::i18n::text(
+                            "同步可能使添加和移除收藏变慢。关闭后使用 Rust Explorer 的独立收藏夹。",
+                        )),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(t.muted))
+                        .child(rust_explorer::i18n::text("Windows 10 请使用本地收藏夹。")),
+                );
+        }
         if self.options_page == 1 {
             body = body.child(
                 button(
@@ -7422,6 +7596,7 @@ impl Explorer {
 fn toggle_option(settings: &mut Settings, id: &str) {
     match id {
         "quick-access-new-tab" => settings.quick_access_new_tab = !settings.quick_access_new_tab,
+        "sync-file-favorites" => settings.sync_file_favorites = !settings.sync_file_favorites,
         "blank-double-click-up" => settings.blank_double_click_up = !settings.blank_double_click_up,
         "single" => settings.single_click = !settings.single_click,
         "confirm-recycle-delete" => {

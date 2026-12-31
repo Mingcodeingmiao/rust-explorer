@@ -114,6 +114,9 @@ pub struct Response {
     /// Actual Shell paths, independent of whether an inverse could be recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renamed: Option<(PathBuf, PathBuf)>,
+    /// Successful local moves and renames, including operations without undo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relocations: Vec<(PathBuf, PathBuf)>,
     /// Present for undo/redo execution, containing only unexecuted source actions.
     pub remaining: Option<Transaction>,
     pub warning: Option<String>,
@@ -380,6 +383,14 @@ struct State {
 struct Sink {
     state: Arc<Mutex<State>>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiptKind {
+    Copy,
+    Move,
+    Rename,
+    Delete,
+}
+
 impl Sink_Impl {
     fn remember_destinations(state: &mut State, folder: &Path) {
         if !state.scanned_destinations.insert(key(folder)) {
@@ -433,9 +444,10 @@ impl Sink_Impl {
         source: Ref<'_, IShellItem>,
         target: Ref<'_, IShellItem>,
         hr: HRESULT,
-        copied: bool,
-        renamed: bool,
+        kind: ReceiptKind,
     ) {
+        let copied = kind == ReceiptKind::Copy;
+        let renamed = kind == ReceiptKind::Rename;
         let parsing_name = target.as_ref().and_then(|item| unsafe {
             let text = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).ok()?;
             let value = text.to_string().ok();
@@ -466,6 +478,12 @@ impl Sink_Impl {
         };
         if source == target {
             return;
+        }
+        if matches!(kind, ReceiptKind::Move | ReceiptKind::Rename) {
+            state
+                .response
+                .relocations
+                .push((source.clone(), target.clone()));
         }
         if renamed {
             state.response.renamed = Some((source.clone(), target.clone()));
@@ -528,7 +546,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         h: HRESULT,
         t: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.post(s, t, h, false, true);
+        self.post(s, t, h, ReceiptKind::Rename);
         Ok(())
     }
     fn PreMoveItem(
@@ -564,7 +582,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         h: HRESULT,
         t: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.post(s, t, h, false, false);
+        self.post(s, t, h, ReceiptKind::Move);
         Ok(())
     }
     fn PreCopyItem(
@@ -586,7 +604,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         h: HRESULT,
         t: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.post(s, t, h, true, false);
+        self.post(s, t, h, ReceiptKind::Copy);
         Ok(())
     }
     fn PreDeleteItem(&self, _: u32, s: Ref<'_, IShellItem>) -> windows::core::Result<()> {
@@ -602,7 +620,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         h: HRESULT,
         t: Ref<'_, IShellItem>,
     ) -> windows::core::Result<()> {
-        self.post(s, t, h, false, false);
+        self.post(s, t, h, ReceiptKind::Delete);
         Ok(())
     }
     fn PreNewItem(&self, _: u32, _: Ref<'_, IShellItem>, _: &PCWSTR) -> windows::core::Result<()> {

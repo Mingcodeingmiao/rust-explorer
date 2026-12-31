@@ -26,7 +26,7 @@ fn special(path: &std::path::Path) -> bool {
 pub(super) fn is_app_virtual(path: &std::path::Path) -> bool {
     matches!(
         path.to_string_lossy().as_ref(),
-        "::ThisPC" | "::Network" | "::Libraries" | "::QuickAccess"
+        "::ThisPC" | "::Network" | "::Libraries" | "::QuickAccess" | "::Home"
     )
 }
 /// Portable devices and other Shell namespace folders need IShellItem
@@ -37,12 +37,16 @@ pub(super) fn is_shell_folder(path: &std::path::Path) -> bool {
 pub(super) fn is_virtual(path: &std::path::Path) -> bool {
     is_app_virtual(path) || is_shell_folder(path)
 }
+pub(super) fn is_quick_access_page(path: &std::path::Path) -> bool {
+    matches!(path.to_str(), Some("::Home" | "::QuickAccess"))
+}
 pub(super) fn location_name(path: &std::path::Path) -> String {
     match path.to_string_lossy().as_ref() {
         "::ThisPC" => computer_name(),
         "::Network" => rust_explorer::i18n::text("网络").into(),
         "::Libraries" => rust_explorer::i18n::text("库").into(),
         "::QuickAccess" => rust_explorer::i18n::text("快速访问").into(),
+        "::Home" => rust_explorer::i18n::text("主文件夹").into(),
         _ => path
             .file_name()
             .unwrap_or(path.as_os_str())
@@ -337,24 +341,12 @@ impl Explorer {
         if self.quick_access_busy || self.quick_access_tick.elapsed() < Duration::from_secs(15) {
             return;
         }
-        // Reuse the list this process already read: opening a window must not wait
-        // for another Quick Access helper.
-        if self.system_quick_access.is_empty() {
-            if let Some(cached) = rust_explorer::quick_access::cached() {
-                self.quick_access_tick = Instant::now();
-                self.system_quick_access = cached;
-                if self.dir() == PathBuf::from("::QuickAccess") && self.is_home() {
-                    self.sync_computer_entries();
-                }
-                cx.notify();
-                return;
-            }
-        }
         self.quick_access_busy = true;
+        let favorite_revision = self.favorite_revision;
         self.quick_access_tick = Instant::now();
         let task = cx.background_executor().spawn(async {
-            volumes::bounded::<Vec<rust_explorer::quick_access::Item>>(
-                "--quick-access",
+            volumes::bounded::<rust_explorer::quick_access::Snapshot>(
+                "--quick-access-state",
                 "null",
                 Duration::from_secs(4),
             )
@@ -363,18 +355,23 @@ impl Explorer {
             let result = task.await;
             let _ = view.update(cx, |v, cx| {
                 v.quick_access_busy = false;
-                if result.is_err() && v.dir() == PathBuf::from("::QuickAccess") {
+                if v.favorite_revision != favorite_revision {
+                    v.quick_access_tick = Instant::now() - Duration::from_secs(16);
+                    v.refresh_quick_access(cx);
+                    return;
+                }
+                if result.is_err() && navigation::is_quick_access_page(&v.dir()) {
                     v.status =
                         rust_explorer::i18n::text("快速访问读取失败，保留已有列表 · F5 重试")
                             .into();
                     cx.notify();
                 }
-                if let Ok(items) = result {
-                    rust_explorer::quick_access::remember(&items);
+                if let Ok(snapshot) = result {
+                    let items = snapshot.reconcile(&v.system_quick_access);
                     if v.system_quick_access != items {
                         let anchor = v.navigation_anchor();
                         v.system_quick_access = items;
-                        if v.dir() == PathBuf::from("::QuickAccess") && v.is_home() {
+                        if navigation::is_quick_access_page(&v.dir()) && v.is_home() {
                             v.sync_computer_entries();
                         }
                         v.restore_navigation_anchor(anchor);
@@ -389,13 +386,15 @@ impl Explorer {
         let mut items: Vec<_> = self
             .system_quick_access
             .iter()
-            .filter(|item| !self.settings.quick_access_hidden.contains(&item.path))
+            .filter(|item| {
+                !item.file_favorite && !self.settings.quick_access_hidden.contains(&item.path)
+            })
             .map(|item| (item.name.clone(), item.path.clone()))
             .collect();
         for path in &self.settings.favorites {
             // Virtual roots (This PC, Network, Libraries) cannot be Quick Access
             // targets; older builds could leave such a dead entry here.
-            if is_virtual(path) {
+            if is_virtual(path) || self.settings.file_favorites.contains(path) {
                 continue;
             }
             if self.settings.quick_access_hidden.contains(path) {
@@ -570,11 +569,9 @@ impl Explorer {
     /// above This PC, plus the folders pinned to Quick Access.
     pub(super) fn root_place_rows(&self) -> Vec<CrumbRow> {
         let mut rows = Vec::new();
-        let home = shell::known_folder(&windows::Win32::UI::Shell::FOLDERID_Profile)
-            .unwrap_or_else(|| PathBuf::from("C:\\"));
         rows.push(CrumbRow {
             label: rust_explorer::i18n::text("主文件夹").to_string(),
-            path: home,
+            path: PathBuf::from("::Home"),
             glyph: Some("home"),
         });
         for (name, path) in self.quick_access_items() {
@@ -611,14 +608,14 @@ impl Explorer {
     pub(super) fn sync_computer_entries(&mut self) {
         let selected = self.paths();
         let network = self.dir() == PathBuf::from("::Network");
-        let mut entries: Vec<Entry> = if self.dir() == PathBuf::from("::QuickAccess") {
+        let mut entries: Vec<Entry> = if navigation::is_quick_access_page(&self.dir()) {
             self.quick_access_items()
                 .into_iter()
                 .map(|(name, path)| Entry {
                     recycle: None,
-                    path,
+                    directory: !self.settings.file_favorites.contains(&path),
+                    path: path.clone(),
                     name,
-                    directory: true,
                     hidden: false,
                     system: false,
                     link: false,
@@ -627,7 +624,14 @@ impl Explorer {
                     free: None,
                     modified: None,
                     created: None,
-                    kind: rust_explorer::i18n::text("文件夹").into(),
+                    kind: rust_explorer::i18n::text(
+                        if self.settings.file_favorites.contains(&path) {
+                            "文件"
+                        } else {
+                            "文件夹"
+                        },
+                    )
+                    .into(),
                 })
                 .collect()
         } else if self.dir() == PathBuf::from("::Libraries") {
@@ -683,6 +687,47 @@ impl Explorer {
                 })
                 .collect()
         };
+        if self.dir() == PathBuf::from("::Home") {
+            let mut seen = std::collections::HashSet::new();
+            let favorites = self
+                .system_quick_access
+                .iter()
+                .filter(|item| self.settings.sync_file_favorites && item.file_favorite)
+                .map(|item| &item.path)
+                .chain(
+                    self.settings
+                        .file_favorites
+                        .iter()
+                        .filter(|_| !self.settings.sync_file_favorites),
+                );
+            for path in favorites {
+                if !seen.insert(path.to_string_lossy().to_lowercase()) {
+                    continue;
+                }
+                let Some(name) = path.file_name() else {
+                    continue;
+                };
+                entries.push(Entry {
+                    recycle: None,
+                    path: path.clone(),
+                    name: name.to_string_lossy().into_owned(),
+                    directory: false,
+                    hidden: false,
+                    system: false,
+                    link: false,
+                    size: 0,
+                    total: None,
+                    free: None,
+                    modified: None,
+                    created: None,
+                    kind: rust_explorer::i18n::text("文件").into(),
+                });
+            }
+            let query = self.tabs[self.active].query.trim().to_lowercase();
+            if !query.is_empty() {
+                entries.retain(|entry| entry.name.to_lowercase().contains(&query));
+            }
+        }
         if volumes::is_computer(&self.dir()) || self.dir() == PathBuf::from("::Network") {
             entries.sort_by(|a, b| {
                 match (
@@ -698,7 +743,7 @@ impl Explorer {
                     _ => a.path.cmp(&b.path),
                 }
             });
-        } else if self.dir() != PathBuf::from("::QuickAccess") {
+        } else if !navigation::is_quick_access_page(&self.dir()) {
             fs::sort(&mut entries, self.sort, self.descending);
         }
         self.entries = Arc::new(entries);
@@ -893,8 +938,7 @@ impl Explorer {
         };
         add(
             rust_explorer::i18n::text("主文件夹"),
-            shell::known_folder(&windows::Win32::UI::Shell::FOLDERID_Profile)
-                .unwrap_or_else(|| PathBuf::from("C:\\")),
+            PathBuf::from("::Home"),
             "home",
         );
         add(
@@ -2148,95 +2192,177 @@ impl Explorer {
                 .inset_0(),
             );
         }
-        if self.dir() == PathBuf::from("::QuickAccess") {
+        if navigation::is_quick_access_page(&self.dir()) {
+            let home = self.dir() == PathBuf::from("::Home");
             let mut cards = div().flex().flex_wrap().gap_2();
+            let mut favorites = div().flex().flex_wrap().gap_2();
+            let mut favorite_count = 0;
+
             for (index, entry) in self.entries.iter().enumerate() {
                 let path = entry.path.clone();
                 let menu_path = path.clone();
                 let bounds_path = path.clone();
                 let drop_bounds = self.file_drop_bounds.clone();
                 let selected = self.selected.contains(&index);
-                cards = cards.child(
-                    div()
-                        .id(("quick-card", index))
-                        .w(ui(280.))
-                        .h(ui(if self.settings.compact { 64. } else { 80. }))
-                        .relative()
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .rounded(ui(4.))
-                        .bg(rgb(if selected { t.selection } else { t.background }))
-                        .hover(move |s| {
-                            s.bg(rgb(if selected {
-                                if t.dark { 0x465569 } else { 0xb8d7f3 }
-                            } else {
-                                t.hover
-                            }))
-                        })
-                        .child(
-                            canvas(
-                                move |bounds, _, _| {
-                                    drop_bounds.borrow_mut().push((
-                                        bounds_path.clone(),
-                                        bounds,
-                                        true,
-                                    ))
-                                },
-                                |_, _, _, _| {},
+                let favorite = !entry.directory;
+                let pinned = favorite
+                    || self
+                        .system_quick_access
+                        .iter()
+                        .any(|item| item.path == path && item.pinned == Some(true))
+                    || (entry.directory && self.settings.favorites.contains(&path));
+                let subtitle = if self.places.iter().any(|(_, place)| place == &path) {
+                    rust_explorer::i18n::text("本地存储").to_owned()
+                } else {
+                    path.parent().unwrap_or(&path).display().to_string()
+                };
+                let card = div()
+                    .id(("quick-card", index))
+                    .w(ui(280.))
+                    .h(ui(if self.settings.compact { 64. } else { 80. }))
+                    .relative()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .rounded(ui(4.))
+                    .bg(rgb(if selected { t.selection } else { t.background }))
+                    .hover(move |s| {
+                        s.bg(rgb(if selected {
+                            if t.dark { 0x465569 } else { 0xb8d7f3 }
+                        } else {
+                            t.hover
+                        }))
+                    })
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                drop_bounds.borrow_mut().push((
+                                    bounds_path.clone(),
+                                    bounds,
+                                    !favorite,
+                                ))
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(visual::file_icon_sized(&path, entry.directory, t.text, 40.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .overflow_hidden()
+                                    .child(entry.name.clone()),
                             )
-                            .absolute()
-                            .inset_0(),
-                        )
-                        .child(visual::file_icon_sized(&path, true, t.text, 48.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .overflow_hidden()
-                                        .child(entry.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(ui(12.))
-                                        .text_color(rgb(t.muted))
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .overflow_hidden()
-                                        .child(path.display().to_string()),
-                                ),
-                        )
-                        .child(visual::icon("pin", t.muted))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |v, e: &MouseDownEvent, w, cx| {
-                                cx.stop_propagation();
-                                v.select(index, e.modifiers.control, e.modifiers.shift, w, cx);
-                                if rust_explorer::navigation_gesture::opens_on_click(e.click_count)
-                                    || v.settings.single_click
-                                {
-                                    v.open_selected(cx);
+                            .child(
+                                div()
+                                    .text_size(ui(12.))
+                                    .text_color(rgb(t.muted))
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .overflow_hidden()
+                                    .child(subtitle),
+                            ),
+                    )
+                    .when(pinned, |d| d.child(visual::icon("pin", t.muted)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |v, e: &MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            v.select(index, e.modifiers.control, e.modifiers.shift, w, cx);
+                            if rust_explorer::navigation_gesture::opens_on_click(e.click_count)
+                                || v.settings.single_click
+                            {
+                                v.open_selected(cx);
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if favorite && !v.selected.contains(&index) {
+                                v.selected.clear();
+                                v.selected.insert(index);
+                            }
+                            v.context_target = Some(menu_path.clone());
+                            v.popup = Some((
+                                if favorite {
+                                    "home-favorite-menu"
+                                } else {
+                                    "quick-menu"
                                 }
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |v, e: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                v.context_target = Some(menu_path.clone());
-                                v.popup = Some(("quick-menu".into(), e.position));
-                                v.submenu = None;
-                                cx.notify();
-                            }),
-                        ),
-                );
+                                .into(),
+                                e.position,
+                            ));
+                            v.submenu = None;
+                            cx.notify();
+                        }),
+                    );
+                if home && favorite {
+                    favorite_count += 1;
+                    favorites = favorites.child(card);
+                } else {
+                    cards = cards.child(card);
+                }
+            }
+            if home {
+                let quick_key = "home-quick";
+                let favorite_key = "home-favorites";
+                let quick_open = !self.device_groups.contains(quick_key);
+                let favorites_open = !self.device_groups.contains(favorite_key);
+                let section = |key: &'static str, title: &'static str, open: bool| {
+                    button(key, title, t)
+                        .justify_start()
+                        .child(visual::icon(
+                            if open {
+                                "chevron-down"
+                            } else {
+                                "chevron-right"
+                            },
+                            t.muted,
+                        ))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if !v.device_groups.remove(key) {
+                                v.device_groups.insert(key.into());
+                                v.selected.clear();
+                                v.clear_preview();
+                            }
+                            cx.notify();
+                        }))
+                };
+                return body
+                    .p_4()
+                    .gap_3()
+                    .child(section(
+                        quick_key,
+                        rust_explorer::i18n::text("快速访问"),
+                        quick_open,
+                    ))
+                    .when(quick_open, |d| d.child(cards))
+                    .child(section(
+                        favorite_key,
+                        rust_explorer::i18n::text("收藏夹"),
+                        favorites_open,
+                    ))
+                    .when(favorites_open, |d| {
+                        if favorite_count == 0 {
+                            d.child(div().p_4().text_color(rgb(t.muted)).child(
+                                rust_explorer::i18n::text("从文件菜单添加收藏后，可在这里打开。"),
+                            ))
+                        } else {
+                            d.child(favorites)
+                        }
+                    })
+                    .into_any_element();
             }
             return body
                 .child(
